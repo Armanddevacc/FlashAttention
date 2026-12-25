@@ -2,3 +2,6 @@
 __pycache__/
 .pytest_cache/
 flash-attention-1.0.9/
+build/
+*.so
+.vscode
