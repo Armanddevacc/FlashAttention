@@ -16,6 +16,9 @@ def time_gpu(fn, warmup=20, reps=100):
 
     return statistics.mean(times), statistics.median(times), statistics.stdev(times)
 
+
+
+
 def time_cpu(fn, warmup=5, reps=30):
     for _ in range(warmup):
         fn()
