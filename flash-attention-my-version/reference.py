@@ -11,9 +11,9 @@ class NaiveAttention(torch.nn.Module):
     both of the naive and flash version to be interchangeable
     """
 
-    def __init__(self, p_dropout = 0.0):
-        self.p_dropout = p_dropout
+    def __init__(self, dropout_p=0.0):
         super().__init__()
+        self.dropout_p = dropout_p
 
     def forward(self, q, k, v, key_padding_mask=None):
         # q, k, v: (B, H, N, d); key_padding_mask: bool (B, N), True = keep
