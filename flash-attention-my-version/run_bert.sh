@@ -246,15 +246,23 @@ run() { # run <speed|train> <version> <number of runs>
     export WANDB_MODE=disabled
 
     # their launcher ties each GPU to its CPU cores: give it this machine's
+    local cpus cores nodes flags=""
+    cpus=$(lscpu -p=CPU | grep -vc '^#')
+    cores=$(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l)
+    nodes=$(find /sys/devices/system/node -maxdepth 1 -name 'node[0-9]*' | wc -l)
     DGXNSOCKET=$(lscpu -p=SOCKET | grep -v '^#' | sort -u | wc -l)
-    DGXSOCKETCORES=$(($(lscpu -p=CORE,SOCKET | grep -v '^#' | sort -u | wc -l) / DGXNSOCKET))
+    # some virtual machines show one socket per CPU
+    [ "$DGXNSOCKET" -le 2 ] || DGXNSOCKET=1
+    DGXSOCKETCORES=$((cores / DGXNSOCKET))
     export DGXNSOCKET DGXSOCKETCORES
+    # it expects two threads per core, which virtual machines may not have
+    [ "$cpus" -eq $((2 * cores)) ] || flags="'--no_hyperthreads' "
     # it also ties the memory, which containers often forbid
-    if ! numactl --membind=0 true 2> /dev/null ||
-        [ "$(find /sys/devices/system/node -maxdepth 1 -name 'node[0-9]*' | wc -l)" -ne "$DGXNSOCKET" ]; then
-        echo "== Not binding memory"
-        grep -q no_membind run_and_time.sh || sed -i "s/'bind_pyt'/'bind_pyt' '--no_membind'/" run_and_time.sh
+    if [ "$nodes" -ne "$DGXNSOCKET" ] || ! numactl --membind=0 true 2> /dev/null; then
+        flags="$flags'--no_membind' "
     fi
+    echo "== $cpus CPUs, $cores cores, $DGXNSOCKET socket(s), $nodes memory node(s); launcher options: ${flags:-none}"
+    sed -i "s/'bind_pyt' .*\"--nsockets/'bind_pyt' $flags\"--nsockets/" run_and_time.sh
 
     local seed log smi failed=0
     for seed in $(seq "${FIRST_SEED:-1}" $((${FIRST_SEED:-1} + count - 1))); do
