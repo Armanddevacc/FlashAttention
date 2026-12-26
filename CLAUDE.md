@@ -4,9 +4,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project
 
-Reproduction of FlashAttention (Dao et al., 2022) with a handwritten CUDA kernel, later used for dashcam sign/hazard segmentation. `ROADMAP.md` is the source of truth for scope, milestones (A1–A6 kernel and benchmarks, T1–T4 application), acceptance criteria and the paper's target numbers. Read the relevant milestone before starting work on it.
+Reproduction of FlashAttention (Dao et al., 2022) with the authors' CUDA kernel, later used for dashcam sign/hazard segmentation. `ROADMAP.md` is the source of truth for scope, milestones (A1–A6 kernel and benchmarks, T1–T4 application), acceptance criteria and the paper's target numbers. Read the relevant milestone before starting work on it.
 
-The kernel is written by hand to learn CUDA: explain, review, and build tests or benchmarks around it, but don't write the kernel code unless asked.
+The kernel is the authors' own (since 26 December 2026). The handwritten one it replaced is in commit `0d47035`; `ROADMAP.md` still describes that plan. The user wants to study the kernel: explain it, but don't modify it unless asked.
 
 ## Commands
 
@@ -41,15 +41,15 @@ cd flash-attention-my-version && python3 setup.py build_ext --inplace
 
 - `flash-attention-my-version/`: our code. The directory name has hyphens, so it is not an importable package. Modules import each other by bare name (`from reference import NaiveAttention`); pytest handles this, and the notebook adds the directory to `sys.path`.
   - `reference.py`: `NaiveAttention`, both the correctness reference and the speed baseline.
-  - `bench.py`: the only place where we time anything. `measure` makes the variants (`naive`, `flash`, `flash-<key_tile>`) take turns, because the T4 slows down as it heats up: never time all of naive and then all of flash. Speedups are computed round by round. Results go to `results/*.csv` with the commit, GPU, PyTorch version, clock and temperature.
-  - `csrc/attn.cu` (forward kernels: untiled fp32, tiled fp32, tiled fp16 on tensor cores, and `paper_fp16_kernel`, the default; backward kernel: fp16), `csrc/attn.h` (launch functions), `csrc/attn_api.cpp` (tensor checks and pybind11 binding, module `attn_cuda`), `attn.py` (`autograd.Function` and module). `FlashAttention` picks the kernel from the input type; backward and dropout are fp16 only, and raise `NotImplementedError` in fp32.
-  - Dropout is a function of (seed, head, query, key), so the backward only needs the forward's seed. `attn_cuda.dropout_mask` returns the same factors, so tests can give them to naive attention. Changing how one kernel numbers the elements of P means changing all three.
-- **Reference version of the paper:** Figure 8 was almost certainly measured with commit `bd60750e` (4 June 2022) of github.com/Dao-AILab/flash-attention, not 1.0.9. `paper_fp16_kernel` follows its forward: 4 warps splitting the keys, K and V in registers, 256 keys per tile on a T4 (128 with dropout or if N <= 128). Its backward has the same tiles as ours, but a race condition on dQ that was fixed on 25 June (`ea38d3d2`): do not copy it.
+  - `bench.py`: the only place where we time anything. `measure` makes the variants (`naive`, `flash`) take turns, because the T4 slows down as it heats up: never time all of naive and then all of flash. Speedups are computed round by round. Results go to `results/*.csv` with the commit, GPU, PyTorch version, clock and temperature.
+  - `csrc/` and `flash_attn_interface.py`: the authors' code at commit `bd60750e` (4 June 2022, Apache 2.0), unmodified; module `flash_attn_cuda`. `csrc/cutlass` is a git submodule, which `setup.py` downloads if it is missing.
+  - `attn.py` (`FlashAttention`) and `reference.py` share three methods: `prepare` converts q, k, v and the mask to the authors' layout, `attend` computes, `forward` does both. `bench.py` times `attend` only, as the authors do.
+- **Reference version of the paper:** Figure 8 was almost certainly measured with commit `bd60750e` of github.com/Dao-AILab/flash-attention, not 1.0.9. Its backward has a race condition on dQ, fixed on 25 June (`ea38d3d2`): do not train with it before applying the fix. The tests skip dQ for this reason.
 - `flash-attention-1.0.9/`: the authors' official release, for reference only. It is gitignored, so it is absent from fresh clones and from Kaggle. Useful entry points: `attention_ref` in `benchmarks/benchmark_flash_attention.py`, `csrc/flash_attn/src/fmha_{fprop,dgrad}_kernel_1xN*.h`, and `tests/test_flash_attn.py`.
 
 ## Constraints that span files
 
-- **Shared interface:** naive and flash modules must be interchangeable: `forward(q, k, v, key_padding_mask=None)`, with `dropout_p` in the constructor. `q, k, v` and the output are `(B, H, N, d)`; the mask is bool `(B, N)` with `True` = keep; dropout applies only in training mode. `NaiveAttention` does not support the mask or dropout yet (A1).
+- **Shared interface:** naive and flash modules must be interchangeable: `forward(q, k, v, key_padding_mask=None)`, with `dropout_p` in the constructor. `q, k, v` and the output are `(B, H, N, d)`; the mask is bool `(B, N)` with `True` = keep; dropout applies only in training mode. Flash outputs 0 for the padding, where naive computes a value.
 - **FlashAttention v1, not v2:** follow Algorithm 1 of the 2022 paper: outer loop over key tiles, inner loop over query tiles, with O, l and m going back to GPU memory between key tiles. FlashAttention-2 swaps the loops.
 - **Kernel scope:** self-attention, d = 64, fp16 (the T4 has no native bf16). No causal mask or block-sparse attention.
 - **Baseline:** follow the authors' `attention_ref`, with separate PyTorch operations, and scale `k` by 1/sqrt(d) before the product, not the N×N scores after it. Never use `F.scaled_dot_product_attention` (SDPA) or a handwritten CUDA naive version as the speed baseline. SDPA is fine for checking correctness.

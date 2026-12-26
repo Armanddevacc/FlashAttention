@@ -24,17 +24,6 @@ def test_speedup_is_computed_round_by_round():
     assert flash["paper"] == 2.5
 
 
-def test_their_kernel_is_compared_with_their_naive():
-    results = {
-        "naive": fake_result([[4.0, 4.0]]),
-        "authors-naive": fake_result([[8.0, 8.0]]),
-        "authors-flash": fake_result([[2.0, 2.0]]),
-    }
-    _, naive, flash = bench.summarize(results, paper=2.5)
-    assert (naive["baseline"], naive["speedup"], naive["paper"]) == ("naive", 0.5, None)
-    assert (flash["baseline"], flash["speedup"]) == ("authors-naive", 4.0)
-
-
 def test_measure_alternates_the_variants():
     calls = []
     fns = {name: lambda name=name: calls.append(name) for name in ("a", "b")}
@@ -58,7 +47,7 @@ def test_out_of_memory_keeps_the_other_variants():
 
 def test_figure8_on_cpu(tmp_path):
     rows = bench.run_figure8(
-        ["naive", "authors-naive"],
+        ["naive"],
         [32],
         batch=2,
         heads=2,
@@ -68,7 +57,7 @@ def test_figure8_on_cpu(tmp_path):
         reps=2,
         warmup=1,
     )
-    assert len(rows) == 2 * len(bench.SETTINGS) * len(bench.PASSES)
+    assert len(rows) == len(bench.SETTINGS) * len(bench.PASSES)
 
     path = tmp_path / "results" / "figure8.csv"
     bench.write_csv(rows, path, {"gpu": "none"})

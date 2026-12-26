@@ -1,0 +1,3 @@
+[submodule "flash-attention-my-version/csrc/cutlass"]
+	path = flash-attention-my-version/csrc/cutlass
+	url = https://github.com/NVIDIA/cutlass.git

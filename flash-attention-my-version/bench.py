@@ -9,6 +9,9 @@ Figure 5 (A100): python bench.py figure8 --batch 8 --seq-lens 128 256 512 1024 2
 GPU clocks drop as the card heats up, so timing all of naive and then all of flash would compare
 two different speeds. Here the variants take turns within each configuration, and the speedup is
 computed separately for each round.
+
+Like in the authors' benchmark, only the attention itself is timed (attend), on inputs already in
+its own layout (prepare). FlashAttention.forward also converts, so it takes a little longer.
 """
 
 import argparse
@@ -21,7 +24,6 @@ import time
 from functools import partial
 from pathlib import Path
 
-import authors
 import torch
 from reference import NaiveAttention
 
@@ -34,11 +36,7 @@ SETTINGS = {
     "mask + dropout": (True, 0.1),
 }
 PASSES = ("forward", "forward + backward")
-# flash: our default kernel. flash-<keys per tile>: our first forward, see attn.py
-# authors-naive and authors-flash: their own code, see authors.py
-VARIANTS = (
-    "naive", "flash", "flash-64", "flash-128", "flash-192", "authors-naive", "authors-flash"
-)  # fmt: skip
+VARIANTS = ("naive", "flash")
 
 # Speedups over naive on a T4, read off Figure 8 of the paper: (setting, pass) -> N -> speedup
 PAPER_T4 = {
@@ -129,14 +127,9 @@ def measure(fns, rounds=5, reps=20, warmup=20):
 def make_attention(variant, dropout_p=0.0):
     if variant == "naive":
         return NaiveAttention(dropout_p=dropout_p)
-    if variant == "authors-naive":
-        return authors.AuthorsNaive(dropout_p)
-    if variant == "authors-flash":
-        return authors.AuthorsFlash(dropout_p)
     from attn import FlashAttention  # here, so that naive runs without the extension
 
-    key_tile = None if variant == "flash" else int(variant.removeprefix("flash-"))
-    return FlashAttention(dropout_p=dropout_p, key_tile=key_tile)
+    return FlashAttention(dropout_p=dropout_p)
 
 
 def make_inputs(batch, heads, N, dtype, device):
@@ -147,13 +140,16 @@ def make_inputs(batch, heads, N, dtype, device):
     return [x.requires_grad_() for x in (q, k, v)], grad
 
 
-def adapt_inputs(variant, qkv, grad, mask):
-    """The same data in the layout this variant takes: (inputs, grad, mask)."""
-    if variant == "authors-naive":
-        return authors.naive_inputs(qkv, grad, mask)
-    if variant == "authors-flash":
-        return authors.flash_inputs(qkv, grad, mask)
-    return qkv, grad, mask
+def adapt_inputs(attn, qkv, grad, mask):
+    """The same data in the layout this module computes on: (inputs, grad, mask)."""
+    grad = grad.transpose(1, 2)
+    if isinstance(attn, NaiveAttention):
+        grad = grad.contiguous()
+    else:  # without the padding
+        grad = grad.flatten(0, 1) if mask is None else grad[mask]
+    with torch.no_grad():
+        x, mask = attn.prepare(*qkv, mask)
+    return x.requires_grad_(), grad, mask
 
 
 def make_mask(batch, N, device):
@@ -164,17 +160,16 @@ def make_mask(batch, N, device):
 
 def forward(attn, qkv, mask):
     with torch.no_grad():
-        attn(*qkv, key_padding_mask=mask)
+        attn.attend(qkv, mask)
 
 
 def forward_backward(attn, qkv, mask, grad):
-    torch.autograd.grad(attn(*qkv, key_padding_mask=mask), qkv, grad)
+    torch.autograd.grad(attn.attend(qkv, mask), qkv, grad)
 
 
 def summarize(results, paper):
     """
-    One dict per variant. Speedups are over naive, from the median time of each round. The authors'
-    kernel is compared with the authors' naive version if it was measured, as in the paper.
+    One dict per variant. Speedups are over naive, from the median time of each round.
     """
     medians = {
         name: [statistics.median(times) for times in result["times"]]
@@ -195,17 +190,12 @@ def summarize(results, paper):
             "clock_mhz": statistics.mean(result["clock"]),
             "temperature_c": max(result["temperature"]),
         }
-        baseline = "naive"
-        if name == "authors-flash" and "authors-naive" in results:
-            baseline = "authors-naive"
-        if name != baseline and baseline in medians:
-            speedups = [a / b for a, b in zip(medians[baseline], medians[name])]
-            row["baseline"] = baseline
+        if name != "naive" and "naive" in medians:
+            speedups = [a / b for a, b in zip(medians["naive"], medians[name])]
             row["speedup"] = statistics.median(speedups)
             row["speedup_min"] = min(speedups)
             row["speedup_max"] = max(speedups)
-            # authors-naive over naive only compares two baselines
-            row["paper"] = None if name == "authors-naive" else paper
+            row["paper"] = paper
         rows.append(row)
     return rows
 
@@ -220,8 +210,6 @@ def print_row(row):
     line += f"{row['median_ms']:8.3f} ms  {row['clock_mhz']:5.0f} MHz {row['temperature_c']:3.0f} C"
     if "speedup" in row:
         line += f"  x{row['speedup']:.2f} [{row['speedup_min']:.2f}, {row['speedup_max']:.2f}]"
-        if row["baseline"] != "naive":
-            line += f" over {row['baseline']}"
         if row["paper"]:
             gap = row["speedup"] / row["paper"] - 1
             line += f"  paper x{row['paper']} ({gap:+.0%})"
@@ -246,7 +234,10 @@ def run_figure8(
         for N in seq_lens:
             qkv, grad = make_inputs(batch, heads, N, dtype, device)
             mask = make_mask(batch, N, device) if use_mask else None
-            inputs = {name: adapt_inputs(name, qkv, grad, mask) for name in variants}
+            inputs = {
+                name: adapt_inputs(attn, qkv, grad, mask)
+                for name, attn in modules.items()
+            }
             for pass_name in PASSES:
                 fns = {}
                 for name, attn in modules.items():
@@ -270,10 +261,11 @@ def run_figure8(
 def peak_memory(variant, N, batch, heads=12):
     """GPU memory (MB) that one forward + backward needs, on top of q, k, v and the gradient."""
     qkv, grad = make_inputs(batch, heads, N, torch.float16, "cuda")
-    qkv, grad, mask = adapt_inputs(variant, qkv, grad, None)
+    attn = make_attention(variant)
+    qkv, grad, mask = adapt_inputs(attn, qkv, grad, None)
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    forward_backward(make_attention(variant), qkv, mask, grad)
+    forward_backward(attn, qkv, mask, grad)
     return (torch.cuda.max_memory_allocated() - before) / 2**20
 
 
@@ -342,13 +334,13 @@ def main():
 
     if args.benchmark == "figure8":
         rows = run_figure8(
-            args.variants or ("naive", "flash", "flash-128"),
+            args.variants or VARIANTS,
             args.seq_lens or (128, 256, 512, 1024, 2048),
             batch=info["batch"],
         )
     else:
         rows = run_memory(
-            args.variants or ("naive", "flash"),
+            args.variants or VARIANTS,
             args.seq_lens or (512, 1024, 2048, 4096),
             batch=info["batch"],
         )
