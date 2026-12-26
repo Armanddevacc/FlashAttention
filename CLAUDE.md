@@ -36,7 +36,8 @@ cd flash-attention-my-version && python3 setup.py build_ext --inplace
 - `flash-attention-my-version/`: our code. The directory name has hyphens, so it is not an importable package. Modules import each other by bare name (`from reference import NaiveAttention`); pytest handles this, and the notebook adds the directory to `sys.path`.
   - `reference.py`: `NaiveAttention`, both the correctness reference and the speed baseline.
   - `bench.py`: `time_gpu` (warm-up, plus `cuda.synchronize` around each call) and `time_cpu`. Both return (mean, median, stdev) in ms.
-  - `csrc/attn.cu` (forward kernels: untiled fp32, tiled fp32, tiled fp16 on tensor cores), `csrc/attn.h` (launch functions), `csrc/attn_api.cpp` (tensor checks and pybind11 binding, module `attn_cuda`), `attn.py` (`autograd.Function` and module). `FlashAttention` picks the kernel from the input type; backward and dropout raise `NotImplementedError` until A4.
+  - `csrc/attn.cu` (forward kernels: untiled fp32, tiled fp32, tiled fp16 on tensor cores; backward kernel: fp16), `csrc/attn.h` (launch functions), `csrc/attn_api.cpp` (tensor checks and pybind11 binding, module `attn_cuda`), `attn.py` (`autograd.Function` and module). `FlashAttention` picks the kernel from the input type; backward and dropout are fp16 only, and raise `NotImplementedError` in fp32.
+  - Dropout is a function of (seed, head, query, key), so the backward only needs the forward's seed. `attn_cuda.dropout_mask` returns the same factors, so tests can give them to naive attention. Changing how one kernel numbers the elements of P means changing all three.
 - `flash-attention-1.0.9/`: the authors' official release, for reference only. It is gitignored, so it is absent from fresh clones and from Kaggle. Useful entry points: `attention_ref` in `benchmarks/benchmark_flash_attention.py`, `csrc/flash_attn/src/fmha_{fprop,dgrad}_kernel_1xN*.h`, and `tests/test_flash_attn.py`.
 
 ## Constraints that span files
