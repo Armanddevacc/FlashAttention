@@ -36,12 +36,13 @@ cd flash-attention-my-version && python3 setup.py build_ext --inplace
 - `flash-attention-my-version/`: our code. The directory name has hyphens, so it is not an importable package. Modules import each other by bare name (`from reference import NaiveAttention`); pytest handles this, and the notebook adds the directory to `sys.path`.
   - `reference.py`: `NaiveAttention`, both the correctness reference and the speed baseline.
   - `bench.py`: `time_gpu` (warm-up, plus `cuda.synchronize` around each call) and `time_cpu`. Both return (mean, median, stdev) in ms.
-  - `csrc/attn.cu` (kernels), `csrc/attn.h` (launch functions), `csrc/attn_api.cpp` (tensor checks and pybind11 binding, module `attn_cuda`), `attn.py` (`autograd.Function` and module). They hold a placeholder elementwise square until A3 replaces it with attention.
+  - `csrc/attn.cu` (forward kernels: untiled fp32, tiled fp32, tiled fp16 on tensor cores), `csrc/attn.h` (launch functions), `csrc/attn_api.cpp` (tensor checks and pybind11 binding, module `attn_cuda`), `attn.py` (`autograd.Function` and module). `FlashAttention` picks the kernel from the input type; backward and dropout raise `NotImplementedError` until A4.
 - `flash-attention-1.0.9/`: the authors' official release, for reference only. It is gitignored, so it is absent from fresh clones and from Kaggle. Useful entry points: `attention_ref` in `benchmarks/benchmark_flash_attention.py`, `csrc/flash_attn/src/fmha_{fprop,dgrad}_kernel_1xN*.h`, and `tests/test_flash_attn.py`.
 
 ## Constraints that span files
 
 - **Shared interface:** naive and flash modules must be interchangeable: `forward(q, k, v, key_padding_mask=None)`, with `dropout_p` in the constructor. `q, k, v` and the output are `(B, H, N, d)`; the mask is bool `(B, N)` with `True` = keep; dropout applies only in training mode. `NaiveAttention` does not support the mask or dropout yet (A1).
+- **FlashAttention v1, not v2:** follow Algorithm 1 of the 2022 paper: outer loop over key tiles, inner loop over query tiles, with O, l and m going back to GPU memory between key tiles. FlashAttention-2 swaps the loops.
 - **Kernel scope:** self-attention, d = 64, fp16 (the T4 has no native bf16). No causal mask or block-sparse attention.
 - **Baseline:** follow the authors' `attention_ref`, with separate PyTorch operations. Never use `F.scaled_dot_product_attention` (SDPA) or a handwritten CUDA naive version as the speed baseline. SDPA is fine for checking correctness.
 - **Labelling:** report SDPA results as "SDPA", never "Flash", and record which backend ran.
