@@ -91,9 +91,9 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> attention_forward(
     const at::ScalarType type = q_in.scalar_type();
     TORCH_CHECK(type == at::kHalf || type == at::kFloat,
                 "q, k and v must be float16 or float32, got ", type);
-    TORCH_CHECK(key_tile == 64 || key_tile == 128 || key_tile == 192,
-                "key_tile must be 64, 128 or 192, got ",
-                key_tile);
+    // 0 is the kernel organised like the authors', which chooses its own tiles
+    TORCH_CHECK(key_tile == 0 || key_tile == 64 || key_tile == 128 || key_tile == 192,
+                "key_tile must be 0, 64, 128 or 192, got ", key_tile);
 
     const AttnDropout dropout = make_dropout(dropout_p, seed);
     TORCH_CHECK(type == at::kHalf || dropout.threshold == 0, "dropout needs float16");
@@ -111,7 +111,10 @@ std::tuple<at::Tensor, at::Tensor, at::Tensor> attention_forward(
 
     const c10::cuda::CUDAGuard guard(q.device());
     const cudaStream_t stream = c10::cuda::getCurrentCUDAStream();
-    if (type == at::kHalf) {
+    if (type == at::kHalf && key_tile == 0) {
+        launch_paper_fp16(half_ptr(q), half_ptr(k), half_ptr(v), mask_ptr(mask), half_ptr(out),
+                          state, shape, dropout, stream);
+    } else if (type == at::kHalf) {
         launch_tiled_fp16(half_ptr(q), half_ptr(k), half_ptr(v), mask_ptr(mask),
                           half_ptr(out), state, shape, dropout, key_tile, stream);
     } else {
@@ -181,7 +184,7 @@ PYBIND11_MODULE(attn_cuda, m) {
     m.def("attention_untiled", &attention_untiled, "Untiled fp32 attention (learning step)");
     m.def("attention_forward", &attention_forward, "FlashAttention v1, float16 or float32",
           py::arg("q"), py::arg("k"), py::arg("v"), py::arg("key_padding_mask") = py::none(),
-          py::arg("key_tile") = 128, py::arg("dropout_p") = 0.0, py::arg("seed") = 0);
+          py::arg("key_tile") = 0, py::arg("dropout_p") = 0.0, py::arg("seed") = 0);
     m.def("attention_backward", &attention_backward, "Gradients for q, k and v, float16",
           py::arg("grad"), py::arg("q"), py::arg("k"), py::arg("v"), py::arg("out"), py::arg("l"),
           py::arg("m"), py::arg("key_padding_mask") = py::none(), py::arg("dropout_p") = 0.0,

@@ -9,7 +9,7 @@ pytestmark = pytest.mark.skipif(
 )
 
 # around the tile sizes (16, 32, 64, 128, 192, 256), plus an empty sequence
-SEQ_LENS = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 193, 257, 300, 1024]
+SEQ_LENS = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 193, 256, 257, 300, 1024]
 MASKS = ["none", "padding", "random"]
 
 
@@ -65,7 +65,7 @@ def test_tiled_fp32(N, mask_kind):
     check_fp32(FlashAttention()(q, k, v, mask), q, k, v, mask)
 
 
-@pytest.mark.parametrize("key_tile", [64, 128, 192])
+@pytest.mark.parametrize("key_tile", [None, 64, 128, 192])
 @pytest.mark.parametrize("mask_kind", MASKS)
 @pytest.mark.parametrize("N", SEQ_LENS)
 def test_fp16_error_at_most_twice_naive(N, mask_kind, key_tile):
@@ -282,10 +282,9 @@ def test_dropout_follows_manual_seed_and_training_mode():
 
 
 def test_memory_grows_linearly():
-    from attn import FlashAttention
     from bench import peak_memory
 
-    small, large = (peak_memory(FlashAttention, N, batch=2) for N in (2048, 4096))
+    small, large = (peak_memory("flash", N, batch=2) for N in (2048, 4096))
     assert large < 2.2 * small  # it would be 4 times more with P in memory
 
 

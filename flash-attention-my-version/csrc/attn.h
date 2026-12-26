@@ -56,6 +56,12 @@ void launch_tiled_fp16(const half* q, const half* k, const half* v, const bool* 
                        AttnState state, AttnShape shape, AttnDropout dropout, int key_tile,
                        cudaStream_t stream);
 
+// The same organised like the authors' code of June 2022. It chooses its own tiles: 256 keys, or
+// 128 with dropout or if N <= 128.
+void launch_paper_fp16(const half* q, const half* k, const half* v, const bool* mask, half* out,
+                       AttnState state, AttnShape shape, AttnDropout dropout,
+                       cudaStream_t stream);
+
 // Gradients (Algorithm 4 of the paper). grad is the gradient of the loss with respect to out;
 // out, l, m, mask and dropout must be those of the forward. grad, dq, dk and dv are like q.
 void launch_backward_fp16(const half* q, const half* k, const half* v, const half* out,

@@ -16,7 +16,7 @@ def test_speedup_is_computed_round_by_round():
     # The GPU is twice as slow in the last round: the speedup must not see it.
     results = {
         "naive": fake_result([[4.0, 4.0], [4.0, 4.0], [8.0, 8.0]]),
-        "flash-128": fake_result([[2.0, 2.0], [2.0, 2.0], [4.0, 4.0]]),
+        "flash": fake_result([[2.0, 2.0], [2.0, 2.0], [4.0, 4.0]]),
     }
     naive, flash = bench.summarize(results, paper=2.5)
     assert "speedup" not in naive
@@ -37,9 +37,7 @@ def test_out_of_memory_keeps_the_other_variants():
     def fail():
         raise torch.cuda.OutOfMemoryError
 
-    results = bench.measure(
-        {"naive": fail, "flash-128": lambda: None}, rounds=2, reps=2
-    )
+    results = bench.measure({"naive": fail, "flash": lambda: None}, rounds=2, reps=2)
     naive, flash = bench.summarize(results, paper=None)
     assert naive == {"variant": "naive", "out_of_memory": True}
     assert "speedup" not in flash and flash["median_ms"] >= 0

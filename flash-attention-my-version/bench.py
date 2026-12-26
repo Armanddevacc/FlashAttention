@@ -33,7 +33,8 @@ SETTINGS = {
     "mask + dropout": (True, 0.1),
 }
 PASSES = ("forward", "forward + backward")
-VARIANTS = ("naive", "flash-64", "flash-128", "flash-192")  # flash-<keys per tile>
+# flash: our default kernel. flash-<keys per tile>: our first forward, see attn.py
+VARIANTS = ("naive", "flash", "flash-64", "flash-128", "flash-192")
 
 # Speedups over naive on a T4, read off Figure 8 of the paper: (setting, pass) -> N -> speedup
 PAPER_T4 = {
@@ -126,7 +127,7 @@ def make_attention(variant, dropout_p=0.0):
         return NaiveAttention(dropout_p=dropout_p)
     from attn import FlashAttention  # here, so that naive runs without the extension
 
-    key_tile = int(variant.removeprefix("flash-"))
+    key_tile = None if variant == "flash" else int(variant.removeprefix("flash-"))
     return FlashAttention(dropout_p=dropout_p, key_tile=key_tile)
 
 
@@ -312,13 +313,13 @@ def main():
 
     if args.benchmark == "figure8":
         rows = run_figure8(
-            args.variants or ("naive", "flash-128", "flash-192"),
+            args.variants or ("naive", "flash", "flash-128"),
             args.seq_lens or (128, 256, 512, 1024, 2048),
             batch=info["batch"],
         )
     else:
         rows = run_memory(
-            args.variants or ("naive", "flash-128"),
+            args.variants or ("naive", "flash"),
             args.seq_lens or (512, 1024, 2048, 4096),
             batch=info["batch"],
         )

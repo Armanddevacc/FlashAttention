@@ -40,14 +40,17 @@ class FlashAttention(torch.nn.Module):
     FlashAttention v1 (Dao et al., 2022). Same interface as NaiveAttention. Head size 64, float16.
     float32 also works, on a slower kernel meant for testing: forward only, without dropout.
 
-    key_tile: keys per tile (B_c in the paper), 64, 128 or 192. Only affects the speed of the
-    forward: the backward always uses 128.
+    key_tile: which float16 forward to use. It only changes the speed, not the backward.
+      None: organised like the authors' code of June 2022, with their tiles on a T4: 256 keys, or
+            128 with dropout or if N <= 128.
+      64, 128 or 192: our first version, where each warp takes its own queries, with this many
+            keys per tile. Kept to compare the two.
     """
 
-    def __init__(self, dropout_p=0.0, key_tile=128):
+    def __init__(self, dropout_p=0.0, key_tile=None):
         super().__init__()
         self.dropout_p = dropout_p
-        self.key_tile = key_tile
+        self.key_tile = key_tile or 0  # 0 is how the extension spells None
 
     def forward(self, q, k, v, key_padding_mask=None):
         # q, k, v: (B, H, N, 64); key_padding_mask: bool (B, N), True = keep
