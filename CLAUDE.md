@@ -21,7 +21,13 @@ The kernel is the authors' own (since 26 December 2026). The handwritten one it 
 Run the benchmarks (GPU machine only, after the build):
 
 ```bash
-python3 flash-attention-my-version/bench.py figure8   # or: memory; see --help
+python3 flash-attention-my-version/bench.py figure8   # or: figure5, tables, memory; see --help
+```
+
+Everything for A5 (build, tests, benchmarks) on a rented A100:
+
+```bash
+bash flash-attention-my-version/run_a100.sh   # options go to bench.py, e.g. --seq-lens 128 1024
 ```
 
 Build the CUDA extension (GPU machine only; the `.so` lands next to `attn.py`):
@@ -35,6 +41,7 @@ cd flash-attention-my-version && python3 setup.py build_ext --inplace
 ## Where code runs
 
 - **Local machine (Mac):** no CUDA. Only CPU code and tests run here.
+- **Rented A100 (A5):** the paper used an A100-SXM4-40GB. `run_a100.sh` also times naive with PyTorch 1.12.1, to check the baseline against the paper's absolute times.
 - **Kaggle (Tesla T4):** `nvidia_notebook.ipynb` clones the GitHub repo into `/kaggle/working/FlashAttention`, builds, runs pytest, then runs `bench.py`. It contains no measuring code of its own. It only sees code that has been pushed. Kaggle can give two T4s; benchmark on one only.
 
 ## Architecture

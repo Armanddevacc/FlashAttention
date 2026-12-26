@@ -3,8 +3,7 @@ Build the CUDA extension next to attn.py:
 
     python setup.py build_ext --inplace
 
-Same sources and options as the authors' setup.py, for the T4 only. On an A100, replace
-compute_75 / sm_75 with compute_80 / sm_80.
+Same sources and options as the authors' setup.py, for the T4 (sm_75) and the A100 (sm_80).
 """
 
 import subprocess
@@ -62,6 +61,8 @@ setup(
                     "4",
                     "-gencode",
                     "arch=compute_75,code=sm_75",
+                    "-gencode",
+                    "arch=compute_80,code=sm_80",
                     *generator_flag,
                 ],
             },

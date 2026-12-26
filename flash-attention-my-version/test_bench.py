@@ -45,8 +45,8 @@ def test_out_of_memory_keeps_the_other_variants():
         bench.print_row({"setting": "", "pass": "", "N": 1, **row})
 
 
-def test_figure8_on_cpu(tmp_path):
-    rows = bench.run_figure8(
+def test_speed_on_cpu(tmp_path):
+    rows = bench.run_speed(
         ["naive"],
         [32],
         batch=2,
@@ -56,8 +56,12 @@ def test_figure8_on_cpu(tmp_path):
         rounds=2,
         reps=2,
         warmup=1,
+        paper_speedups={("mask only", "forward"): {32: 2.0}},
+        paper_times={("mask only", "forward", "naive"): {32: 5.0}},
     )
     assert len(rows) == len(bench.SETTINGS) * len(bench.PASSES)
+    compared = [(r["setting"], r["pass"]) for r in rows if "paper_ms" in r]
+    assert compared == [("mask only", "forward")]
 
     path = tmp_path / "results" / "figure8.csv"
     bench.write_csv(rows, path, {"gpu": "none"})
@@ -65,3 +69,16 @@ def test_figure8_on_cpu(tmp_path):
         written = list(csv.DictReader(f))
     assert len(written) == len(rows)
     assert written[0]["gpu"] == "none" and float(written[0]["median_ms"]) > 0
+
+
+def test_paper_numbers_are_complete():
+    for experiment in bench.EXPERIMENTS.values():
+        for numbers in (
+            *experiment["speedups"].values(),
+            *experiment["times"].values(),
+        ):
+            assert tuple(numbers) == experiment["seq_lens"]
+    # Tables 18 and 20 at N = 1024: 1.27 / 0.68 and 3.67 / 2.29
+    speedups = bench.EXPERIMENTS["tables"]["speedups"]
+    assert round(speedups["no mask, no dropout", "forward"][1024], 2) == 1.87
+    assert round(speedups["no mask, no dropout", "forward + backward"][1024], 2) == 1.60

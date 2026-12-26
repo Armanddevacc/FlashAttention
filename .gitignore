@@ -6,3 +6,5 @@ flash-attention-bd60750/
 build/
 *.so
 .vscode
+.venv-2022/
+results-a100.tar.gz

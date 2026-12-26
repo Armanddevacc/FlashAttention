@@ -2,9 +2,9 @@
 Benchmarks of naive attention against our kernel. Build the extension first, then:
 
     python bench.py figure8     # speedups, compared with Figure 8 of the paper on a T4
+    python bench.py figure5     # the same for Figure 5, on an A100
+    python bench.py tables      # times in ms, compared with the paper's tables, on an A100
     python bench.py memory      # peak memory of one forward + backward
-
-Figure 5 (A100): python bench.py figure8 --batch 8 --seq-lens 128 256 512 1024 2048 4096
 
 GPU clocks drop as the card heats up, so timing all of naive and then all of flash would compare
 two different speeds. Here the variants take turns within each configuration, and the speedup is
@@ -29,7 +29,7 @@ from reference import NaiveAttention
 
 REPO = Path(__file__).resolve().parent.parent
 
-# Figure 8 settings: name -> (use padding mask, dropout probability)
+# Settings of the paper's figures: name -> (use padding mask, dropout probability)
 SETTINGS = {
     "no mask, no dropout": (False, 0.0),
     "mask only": (True, 0.0),
@@ -47,6 +47,77 @@ PAPER_T4 = {
     ("mask only", "forward + backward"): {128: 3.4, 256: 2.9, 512: 2.9, 1024: 2.9, 2048: 2.8},
     ("mask + dropout", "forward + backward"): {128: 3.8, 256: 3.2, 512: 3.2, 1024: 3.3, 2048: 3.2},
 }  # fmt: skip
+
+# The same on an A100, from Figure 5. The paper does not name the pass: forward + backward is
+# what the authors' README implies.
+PAPER_A100 = {
+    ("no mask, no dropout", "forward + backward"): {128: 2.0, 256: 2.2, 512: 2.5, 1024: 2.2, 2048: 2.1, 4096: 2.0},
+    ("mask only", "forward + backward"): {128: 2.6, 256: 2.7, 512: 3.9, 1024: 3.8, 2048: 4.1, 4096: 4.2},
+    ("mask + dropout", "forward + backward"): {128: 2.2, 256: 2.2, 512: 4.1, 1024: 4.0, 2048: 4.2, 4096: 4.3},
+}  # fmt: skip
+
+# Tables 9, 11, 12, 14, 18 and 20 of the paper, in ms, on an A100-SXM4-40GB:
+# (setting, pass, variant) -> one time per length in A100_LENS
+A100_LENS = (128, 256, 512, 1024, 2048, 4096)
+PAPER_A100_MS = {
+    ("no mask, no dropout", "forward", "naive"): (0.21, 0.22, 0.43, 1.27, 4.32, 16.47),
+    ("no mask, no dropout", "forward", "flash"): (0.08, 0.09, 0.18, 0.68, 2.40, 8.42),
+    ("no mask, no dropout", "forward + backward", "naive"): (0.67, 0.70, 1.18, 3.67, 13.22, 50.44),
+    ("no mask, no dropout", "forward + backward", "flash"): (0.31, 0.31, 0.73, 2.29, 7.64, 30.09),
+    ("mask only", "forward", "naive"): (0.30, 0.30, 0.63, 1.93, 7.08, 27.45),
+    ("mask only", "forward", "flash"): (0.03, 0.04, 0.17, 0.68, 2.28, 8.40),
+    ("mask only", "forward + backward", "naive"): (0.80, 0.81, 2.08, 7.23, 27.51, 107.58),
+    ("mask only", "forward + backward", "flash"): (0.32, 0.30, 0.83, 2.37, 7.95, 30.77),
+    ("mask + dropout", "forward", "naive"): (0.36, 0.34, 0.78, 2.54, 9.33, 36.33),
+    ("mask + dropout", "forward", "flash"): (0.04, 0.06, 0.21, 0.82, 2.85, 10.41),
+    ("mask + dropout", "forward + backward", "naive"): (0.84, 0.86, 2.35, 8.29, 31.75, 124.19),
+    ("mask + dropout", "forward + backward", "flash"): (0.43, 0.41, 0.95, 2.55, 9.56, 37.49),
+}  # fmt: skip
+
+
+def table_speedups():
+    """Speedups that the paper's own times give: (setting, pass) -> N -> speedup"""
+    return {
+        (setting, pass_name): {
+            N: naive / flash
+            for N, naive, flash in zip(
+                A100_LENS, times, PAPER_A100_MS[setting, pass_name, "flash"]
+            )
+        }
+        for (setting, pass_name, variant), times in PAPER_A100_MS.items()
+        if variant == "naive"
+    }
+
+
+# What the paper measured: the GPU, the configuration and the numbers to compare with
+EXPERIMENTS = {
+    "figure8": {
+        "gpu": "T4",
+        "batch": 12,
+        "heads": 12,
+        "seq_lens": (128, 256, 512, 1024, 2048),
+        "speedups": PAPER_T4,
+        "times": {},
+    },
+    "figure5": {
+        "gpu": "A100",
+        "batch": 8,
+        "heads": 12,
+        "seq_lens": A100_LENS,
+        "speedups": PAPER_A100,
+        "times": {},
+    },
+    "tables": {
+        "gpu": "A100",
+        "batch": 16,
+        "heads": 8,
+        "seq_lens": A100_LENS,
+        "speedups": table_speedups(),
+        "times": {
+            key: dict(zip(A100_LENS, times)) for key, times in PAPER_A100_MS.items()
+        },
+    },
+}
 
 
 # --- Measuring ---------------------------------------------------------------------------------
@@ -121,7 +192,7 @@ def measure(fns, rounds=5, reps=20, warmup=20):
     return results
 
 
-# --- Figure 8 ----------------------------------------------------------------------------------
+# --- Speed -------------------------------------------------------------------------------------
 
 
 def make_attention(variant, dropout_p=0.0):
@@ -208,25 +279,37 @@ def print_row(row):
         print(line + "out of memory", flush=True)
         return
     line += f"{row['median_ms']:8.3f} ms  {row['clock_mhz']:5.0f} MHz {row['temperature_c']:3.0f} C"
+    if row.get("paper_ms"):
+        # the paper gives the mean of 100 calls
+        gap = row["mean_ms"] / row["paper_ms"] - 1
+        line += f"  mean {row['mean_ms']:.3f}, paper {row['paper_ms']} ms ({gap:+.0%})"
     if "speedup" in row:
         line += f"  x{row['speedup']:.2f} [{row['speedup_min']:.2f}, {row['speedup_max']:.2f}]"
         if row["paper"]:
             gap = row["speedup"] / row["paper"] - 1
-            line += f"  paper x{row['paper']} ({gap:+.0%})"
+            line += f"  paper x{row['paper']:.1f} ({gap:+.0%})"
     print(line, flush=True)
 
 
-def run_figure8(
-    variants, seq_lens, batch=12, heads=12, dtype=torch.float16, device="cuda", **timing
+def run_speed(
+    variants,
+    seq_lens,
+    batch,
+    heads,
+    dtype=torch.float16,
+    device="cuda",
+    paper_speedups=None,
+    paper_times=None,
+    **timing,
 ):
-    """Every setting, length and pass. Returns one dict per measurement, for write_csv."""
+    """
+    Every setting, length and pass. Returns one dict per measurement, for write_csv.
+    paper_speedups and paper_times have the format of EXPERIMENTS; leave them out when the GPU or
+    the configuration is not the paper's.
+    """
     torch.manual_seed(0)
-    # the paper's numbers only hold for its own configuration
-    is_paper_config = (
-        device == "cuda"
-        and "T4" in torch.cuda.get_device_name()
-        and (batch, heads) == (12, 12)
-    )
+    paper_speedups = paper_speedups or {}
+    paper_times = paper_times or {}
     rows = []
     for setting, (use_mask, dropout_p) in SETTINGS.items():
         # train() because dropout is off in eval mode
@@ -247,9 +330,13 @@ def run_figure8(
                         if pass_name == "forward"
                         else partial(forward_backward, attn, x, m, dout)
                     )
-                paper = PAPER_T4[setting, pass_name].get(N) if is_paper_config else None
+                paper = paper_speedups.get((setting, pass_name), {}).get(N)
                 config = {"setting": setting, "pass": pass_name, "N": N}
                 for result in summarize(measure(fns, **timing), paper):
+                    key = (setting, pass_name, result["variant"])
+                    paper_ms = paper_times.get(key, {}).get(N)
+                    if paper_ms:
+                        result["paper_ms"] = paper_ms
                     rows.append({**config, **result})
                     print_row(rows[-1])
     return rows
@@ -309,11 +396,11 @@ def main():
     parser = argparse.ArgumentParser(
         description="Benchmark naive attention against our kernel"
     )
-    parser.add_argument("benchmark", choices=("figure8", "memory"))
+    parser.add_argument("benchmark", choices=(*EXPERIMENTS, "memory"))
     parser.add_argument("--variants", nargs="+", choices=VARIANTS)
     parser.add_argument("--seq-lens", nargs="+", type=int)
     parser.add_argument(
-        "--batch", type=int, help="default: 12 for figure8, 2 for memory"
+        "--batch", type=int, help="default: the paper's, or 2 for memory"
     )
     parser.add_argument(
         "--out", type=Path, help="default: results/<benchmark>_<gpu>.csv"
@@ -323,20 +410,27 @@ def main():
         parser.error("no GPU found")
 
     gpu = torch.cuda.get_device_name()
+    experiment = EXPERIMENTS.get(args.benchmark, {"batch": 2, "heads": 12})
     info = {
         "date": datetime.datetime.now().isoformat(timespec="seconds"),
         "commit": current_commit(),
         "gpu": gpu,
         "torch": torch.__version__,
-        "batch": args.batch or (12 if args.benchmark == "figure8" else 2),
+        "batch": args.batch or experiment["batch"],
+        "heads": experiment["heads"],
     }
     print("  ".join(f"{key}={value}" for key, value in info.items()))
 
-    if args.benchmark == "figure8":
-        rows = run_figure8(
+    if args.benchmark in EXPERIMENTS:
+        # the paper's numbers only hold for its own GPU and configuration
+        comparable = experiment["gpu"] in gpu and info["batch"] == experiment["batch"]
+        rows = run_speed(
             args.variants or VARIANTS,
-            args.seq_lens or (128, 256, 512, 1024, 2048),
+            args.seq_lens or experiment["seq_lens"],
             batch=info["batch"],
+            heads=info["heads"],
+            paper_speedups=experiment["speedups"] if comparable else None,
+            paper_times=experiment["times"] if comparable else None,
         )
     else:
         rows = run_memory(
