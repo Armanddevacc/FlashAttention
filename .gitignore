@@ -8,3 +8,4 @@ build/
 .vscode
 .venv-2022/
 results-a100.tar.gz
+.DS_Store

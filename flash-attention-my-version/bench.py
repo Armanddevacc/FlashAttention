@@ -1,5 +1,5 @@
 """
-Benchmarks of naive attention against our kernel. Build the extension first, then:
+Benchmarks of naive attention against FlashAttention (the authors' kernel). Build the extension first, then:
 
     python bench.py figure8     # speedups, compared with Figure 8 of the paper on a T4
     python bench.py figure5     # the same for Figure 5, on an A100
@@ -455,7 +455,7 @@ def cpu_model():
 
 def main():
     parser = argparse.ArgumentParser(
-        description="Benchmark naive attention against our kernel"
+        description="Benchmark naive attention against FlashAttention"
     )
     parser.add_argument("benchmark", choices=(*EXPERIMENTS, "memory"))
     parser.add_argument("--variants", nargs="+", choices=VARIANTS)

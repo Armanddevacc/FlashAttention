@@ -1,6 +1,6 @@
 # FlashAttention project roadmap
 
-We are reproducing FlashAttention (Dao et al., 2022) with our own CUDA kernel, then using it for sign and hazard segmentation on dashcam video. Armand does the kernel and the paper's benchmarks, Titouan the application, and both the demo.
+We are reproducing FlashAttention (Dao et al., 2022) with the authors' CUDA kernel, then using it for sign and hazard segmentation on dashcam video. Armand does the kernel and the paper's benchmarks, Titouan the application, and both the demo.
 
 ## Rules that keep the two tracks independent
 
@@ -80,6 +80,8 @@ That is 1.15× faster. Our goal is the same result: beat Nvidia's published resu
 - Benchmark the three Figure 8 settings, forward and forward + backward, at batch 12. The current notebook uses batch 8 and forward only.
 - Record time, spread and peak memory to CSV. Use `bench.py figure8`.
 - *Done when:* the naive half of Figure 8 is measured, and any out-of-memory case is recorded.
+
+> **A2 to A4 describe the original plan, a handwritten kernel (commit `0d47035`).** Since 26 December 2026 we use the authors' kernel instead, from commit `bd60750e`. Below, "our kernel" means that one.
 
 **A2. Build pipeline**
 - Get a trivial CUDA operation compiled on Kaggle and callable from PyTorch:
@@ -222,5 +224,5 @@ BERT needs the backward kernel and dropout, so it is the first big result at ris
 ## To settle between you
 
 - The course deadline, then dates for each milestone.
-- Who pays for the A100s: about $115 for the 8-GPU runs, or school or cloud credits. Ask your teacher early.
+- Who pays for the A100s: about $55 to $77 for the 8-GPU runs (see A6), or school or cloud credits. Ask your teacher early.
 - The demo's time limit per frame, and which GPU runs it.

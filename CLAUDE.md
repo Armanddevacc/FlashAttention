@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 Reproduction of FlashAttention (Dao et al., 2022) with the authors' CUDA kernel, later used for dashcam sign/hazard segmentation. `ROADMAP.md` is the source of truth for scope, milestones (A1–A6 kernel and benchmarks, T1–T4 application), acceptance criteria and the paper's target numbers. Read the relevant milestone before starting work on it.
 
-The kernel is the authors' own (since 26 December 2026). The handwritten one it replaced is in commit `0d47035`; `ROADMAP.md` still describes that plan. The user wants to study the kernel: explain it, but don't modify it unless asked.
+The kernel is the authors' own (since 26 December 2026). The handwritten one it replaced is in commit `0d47035`; A2 to A4 in `ROADMAP.md` still describe that plan. The user wants to study the kernel: explain it, but don't modify it unless asked.
 
 ## Commands
 

@@ -1,0 +1,5 @@
+# Local development. GPU machines use the PyTorch of their image.
+torch
+pytest
+ruff
+black
