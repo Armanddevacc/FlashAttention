@@ -31,7 +31,13 @@ class FlashAttention(torch.nn.Module):
             lengths = key_padding_mask.sum(dim=1)
             qkv = qkv[key_padding_mask]
         starts = torch.nn.functional.pad(lengths.cumsum(0), (1, 0)).to(torch.int32)
-        return qkv, (starts, int(lengths.max()))
+        longest = int(lengths.max())
+        if longest > 256:
+            # On a T4 without dropout, their forward pads this to a multiple of 256, but their
+            # backward to a multiple of 128. It is also the stride of softmax_lse, so if the two
+            # differ, the backward reads the wrong values. A multiple of 256 suits both.
+            longest = (longest + 255) // 256 * 256
+        return qkv, (starts, longest)
 
     def attend(self, qkv, sequences):
         """The kernel alone, on what prepare returns. This is what bench.py times."""
