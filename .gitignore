@@ -2,6 +2,7 @@
 __pycache__/
 .pytest_cache/
 flash-attention-1.0.9/
+flash-attention-bd60750/
 build/
 *.so
 .vscode

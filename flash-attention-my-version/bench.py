@@ -21,6 +21,7 @@ import time
 from functools import partial
 from pathlib import Path
 
+import authors
 import torch
 from reference import NaiveAttention
 
@@ -34,7 +35,10 @@ SETTINGS = {
 }
 PASSES = ("forward", "forward + backward")
 # flash: our default kernel. flash-<keys per tile>: our first forward, see attn.py
-VARIANTS = ("naive", "flash", "flash-64", "flash-128", "flash-192")
+# authors-naive and authors-flash: their own code, see authors.py
+VARIANTS = (
+    "naive", "flash", "flash-64", "flash-128", "flash-192", "authors-naive", "authors-flash"
+)  # fmt: skip
 
 # Speedups over naive on a T4, read off Figure 8 of the paper: (setting, pass) -> N -> speedup
 PAPER_T4 = {
@@ -125,6 +129,10 @@ def measure(fns, rounds=5, reps=20, warmup=20):
 def make_attention(variant, dropout_p=0.0):
     if variant == "naive":
         return NaiveAttention(dropout_p=dropout_p)
+    if variant == "authors-naive":
+        return authors.AuthorsNaive(dropout_p)
+    if variant == "authors-flash":
+        return authors.AuthorsFlash(dropout_p)
     from attn import FlashAttention  # here, so that naive runs without the extension
 
     key_tile = None if variant == "flash" else int(variant.removeprefix("flash-"))
@@ -137,6 +145,15 @@ def make_inputs(batch, heads, N, dtype, device):
         torch.randn(batch, heads, N, 64, dtype=dtype, device=device) for _ in range(4)
     )
     return [x.requires_grad_() for x in (q, k, v)], grad
+
+
+def adapt_inputs(variant, qkv, grad, mask):
+    """The same data in the layout this variant takes: (inputs, grad, mask)."""
+    if variant == "authors-naive":
+        return authors.naive_inputs(qkv, grad, mask)
+    if variant == "authors-flash":
+        return authors.flash_inputs(qkv, grad, mask)
+    return qkv, grad, mask
 
 
 def make_mask(batch, N, device):
@@ -155,7 +172,10 @@ def forward_backward(attn, qkv, mask, grad):
 
 
 def summarize(results, paper):
-    """One dict per variant. Speedups are over naive, from the median time of each round."""
+    """
+    One dict per variant. Speedups are over naive, from the median time of each round. The authors'
+    kernel is compared with the authors' naive version if it was measured, as in the paper.
+    """
     medians = {
         name: [statistics.median(times) for times in result["times"]]
         for name, result in results.items()
@@ -175,19 +195,24 @@ def summarize(results, paper):
             "clock_mhz": statistics.mean(result["clock"]),
             "temperature_c": max(result["temperature"]),
         }
-        if name != "naive" and "naive" in medians:
-            speedups = [a / b for a, b in zip(medians["naive"], medians[name])]
+        baseline = "naive"
+        if name == "authors-flash" and "authors-naive" in results:
+            baseline = "authors-naive"
+        if name != baseline and baseline in medians:
+            speedups = [a / b for a, b in zip(medians[baseline], medians[name])]
+            row["baseline"] = baseline
             row["speedup"] = statistics.median(speedups)
             row["speedup_min"] = min(speedups)
             row["speedup_max"] = max(speedups)
-            row["paper"] = paper
+            # authors-naive over naive only compares two baselines
+            row["paper"] = None if name == "authors-naive" else paper
         rows.append(row)
     return rows
 
 
 def print_row(row):
     line = (
-        f"{row['setting']:20s} {row['pass']:19s} N={row['N']:5d}  {row['variant']:9s} "
+        f"{row['setting']:20s} {row['pass']:19s} N={row['N']:5d}  {row['variant']:13s} "
     )
     if row.get("out_of_memory"):
         print(line + "out of memory", flush=True)
@@ -195,6 +220,8 @@ def print_row(row):
     line += f"{row['median_ms']:8.3f} ms  {row['clock_mhz']:5.0f} MHz {row['temperature_c']:3.0f} C"
     if "speedup" in row:
         line += f"  x{row['speedup']:.2f} [{row['speedup_min']:.2f}, {row['speedup_max']:.2f}]"
+        if row["baseline"] != "naive":
+            line += f" over {row['baseline']}"
         if row["paper"]:
             gap = row["speedup"] / row["paper"] - 1
             line += f"  paper x{row['paper']} ({gap:+.0%})"
@@ -219,15 +246,16 @@ def run_figure8(
         for N in seq_lens:
             qkv, grad = make_inputs(batch, heads, N, dtype, device)
             mask = make_mask(batch, N, device) if use_mask else None
+            inputs = {name: adapt_inputs(name, qkv, grad, mask) for name in variants}
             for pass_name in PASSES:
-                fns = {
-                    name: (
-                        partial(forward, attn, qkv, mask)
+                fns = {}
+                for name, attn in modules.items():
+                    x, dout, m = inputs[name]
+                    fns[name] = (
+                        partial(forward, attn, x, m)
                         if pass_name == "forward"
-                        else partial(forward_backward, attn, qkv, mask, grad)
+                        else partial(forward_backward, attn, x, m, dout)
                     )
-                    for name, attn in modules.items()
-                }
                 paper = PAPER_T4[setting, pass_name].get(N) if is_paper_config else None
                 config = {"setting": setting, "pass": pass_name, "N": N}
                 for result in summarize(measure(fns, **timing), paper):
@@ -242,9 +270,10 @@ def run_figure8(
 def peak_memory(variant, N, batch, heads=12):
     """GPU memory (MB) that one forward + backward needs, on top of q, k, v and the gradient."""
     qkv, grad = make_inputs(batch, heads, N, torch.float16, "cuda")
+    qkv, grad, mask = adapt_inputs(variant, qkv, grad, None)
     torch.cuda.reset_peak_memory_stats()
     before = torch.cuda.memory_allocated()
-    forward_backward(make_attention(variant), qkv, None, grad)
+    forward_backward(make_attention(variant), qkv, mask, grad)
     return (torch.cuda.max_memory_allocated() - before) / 2**20
 
 
@@ -256,7 +285,7 @@ def run_memory(variants, seq_lens, batch):
             rows.append(
                 {"N": N, "variant": variant, "peak_mb": peak_memory(variant, N, batch)}
             )
-            print(f"N={N:5d}  {variant:9s} {rows[-1]['peak_mb']:8.1f} MB", flush=True)
+            print(f"N={N:5d}  {variant:13s} {rows[-1]['peak_mb']:8.1f} MB", flush=True)
     return rows
 
 
