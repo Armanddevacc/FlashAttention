@@ -8,8 +8,8 @@ pytestmark = pytest.mark.skipif(
     not torch.cuda.is_available(), reason="the extension needs a GPU"
 )
 
-# around the tile sizes (16, 32, 64, 128), plus an empty sequence
-SEQ_LENS = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 300, 1024]
+# around the tile sizes (16, 32, 64, 128, 192, 256), plus an empty sequence
+SEQ_LENS = [0, 1, 15, 16, 17, 63, 64, 65, 127, 128, 129, 193, 257, 300, 1024]
 MASKS = ["none", "padding", "random"]
 
 
@@ -65,7 +65,7 @@ def test_tiled_fp32(N, mask_kind):
     check_fp32(FlashAttention()(q, k, v, mask), q, k, v, mask)
 
 
-@pytest.mark.parametrize("key_tile", [64, 128])
+@pytest.mark.parametrize("key_tile", [64, 128, 192])
 @pytest.mark.parametrize("mask_kind", MASKS)
 @pytest.mark.parametrize("N", SEQ_LENS)
 def test_fp16_error_at_most_twice_naive(N, mask_kind, key_tile):

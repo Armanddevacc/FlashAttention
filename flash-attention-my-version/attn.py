@@ -24,7 +24,7 @@ class FlashAttention(torch.nn.Module):
     FlashAttention v1 (Dao et al., 2022). Same interface as NaiveAttention. Head size 64, float16 (float32 also works, but on a
     slower kernel meant for testing).
 
-    key_tile: keys per tile (B_c in the paper), 64 or 128. Only affects speed.
+    key_tile: keys per tile (B_c in the paper), 64, 128 or 192. Only affects speed.
     """
 
     def __init__(self, dropout_p=0.0, key_tile=128):

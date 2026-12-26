@@ -275,23 +275,32 @@ __global__ void tiled_fp32_kernel(const float* q, const float* k, const float* v
 //
 // A tensor core multiplies two 16x16 fp16 matrices and adds the result to an fp32 one. The 32
 // threads of a warp do it together, through "fragments": registers holding each thread's share
-// of a 16x16 matrix. Each warp takes 16 rows of the query tile and works alone on them; the
-// warps share only the K and V tiles.
+// of a 16x16 matrix. Each warp takes 32 rows of the query tile (2 groups of 16) and works alone
+// on them; the warps share only the K and V tiles.
 //
-// Shared memory, with 4 warps, so 64 queries per tile (the paper's B_r = d):
-//   key_tile  64: 8 KB for K,  8 KB for V, 4 KB per warp for S = 32 KB, two blocks per T4 core
-//   key_tile 128: 16 KB for K, 16 KB for V, 4 KB per warp for S = 48 KB, one block per core, but
-//                 Q and O make half as many trips to GPU memory
-// S only has room for 64 keys. With key_tile = 128, a warp does two chunks of 64 keys in a row,
-// applying the running softmax between them while O is still in registers.
+// Two things matter for speed here:
+//
+// 1. Shared memory is made of 32 banks of 4-byte words, and each bank serves one address at a
+//    time. Reading a 16x16 block reads 8 rows at once. In a plain (keys, 64) array, rows are
+//    128 bytes apart, which is exactly 32 banks: the 8 rows fall on the same banks and wait for
+//    each other. So the tiles are stored block by block, each 16x16 block being contiguous.
+//
+// 2. S never goes through shared memory: the softmax works directly on the fragments. This
+//    needs the layout of an accumulator fragment, which CUDA does not document. It was read
+//    from the code nvcc generates for sm_75: see frag_element and frag_col. The authors rely on
+//    it too. If a GPU used another layout, the results would be wrong and test_ext.py would fail.
 
-constexpr int kMma = 16;                    // side of a tensor core matrix
-constexpr int kWarps = 4;                   // per block
-constexpr int kRows16 = kWarps * kMma;      // queries per tile
-constexpr int kKeys16 = 64;                 // keys per chunk
-constexpr int kKeyGroups = kKeys16 / kMma;  // a chunk is 4 matrices of 16 keys
-constexpr int kDimGroups = kHeadDim / kMma;  // and d is 4 groups of 16 components
-constexpr int kColsPerThread = kKeys16 / 2;  // for the softmax: 16 rows, 2 threads per row
+constexpr int kMma = 16;                     // side of a tensor core matrix
+constexpr int kBlock = kMma * kMma;          // elements of a 16x16 block
+constexpr int kDimGroups = kHeadDim / kMma;  // d is 4 groups of 16 components
+constexpr int kRowGroups = 2;                // groups of 16 queries per warp
+constexpr int kWarpRows = kRowGroups * kMma;
+constexpr int kChunkGroups = 2;  // S is computed by chunks of 2 groups of 16 keys
+constexpr int kChunkKeys = kChunkGroups * kMma;
+
+// exp(x) = 2^(x * log2(e)), and the GPU has an instruction for powers of 2. So S is multiplied
+// by log2(e) along with 1 / sqrt(d), and m is in the same unit.
+constexpr float kScaleBase2 = kScale * 1.44269504088896f;
 
 using FragQ = wmma::fragment<wmma::matrix_a, kMma, kMma, kMma, half, wmma::row_major>;
 using FragP = FragQ;
@@ -299,30 +308,66 @@ using FragP = FragQ;
 using FragKT = wmma::fragment<wmma::matrix_b, kMma, kMma, kMma, half, wmma::col_major>;
 using FragV = wmma::fragment<wmma::matrix_b, kMma, kMma, kMma, half, wmma::row_major>;
 using FragAcc = wmma::fragment<wmma::accumulator, kMma, kMma, kMma, float>;
-constexpr int kAccElements = FragAcc::num_elements;  // per thread: 256 / 32 = 8
+static_assert(FragAcc::num_elements == 8, "unexpected fragment layout");
 
-template <int kKeyTile>
+// Layout of an accumulator: each thread holds 4 elements of row lane / 4, and the same 4
+// columns of row lane / 4 + 8. So 4 consecutive threads share the same two rows.
+// `half_block` (0 or 1) selects the row, and i (0 to 3) one of the 4 elements.
+// i = 0, 1 are neighbours in the matrix, and so are i = 2, 3.
+__device__ int frag_element(int half_block, int i) { return i / 2 * 4 + half_block * 2 + i % 2; }
+__device__ int frag_col(int lane, int i) { return i / 2 * 8 + lane % 4 * 2 + i % 2; }
+
+// Combine the values of the 4 threads that share a row.
+template <bool kIsMax>
+__device__ float quad_reduce(float x) {
+#pragma unroll
+    for (int step = 1; step <= 2; step *= 2) {
+        const float other = __shfl_xor_sync(kAllLanes, x, step);
+        x = kIsMax ? fmaxf(x, other) : x + other;
+    }
+    return x;
+}
+
+// Same as load_rows, but stores the tile block by block: first the 16x16 block of rows 0-15 and
+// components 0-15, then rows 0-15 and components 16-31, and so on.
+__device__ void load_blocks(const half* src, half* dst, int rows, int valid_rows, int id,
+                            int count) {
+    constexpr int kWordsPerRow = kHeadDim * sizeof(half) / sizeof(uint4);  // 8 values per word
+    constexpr int kWordsPerBlock = kBlock * sizeof(half) / sizeof(uint4);
+    const uint4* src_words = reinterpret_cast<const uint4*>(src);
+    uint4* dst_words = reinterpret_cast<uint4*>(dst);
+    for (int i = id; i < rows * kWordsPerRow; i += count) {
+        const int row = i / kWordsPerRow;
+        const int word = i % kWordsPerRow;
+        const int block = row / kMma * kDimGroups + word / 2;
+        dst_words[block * kWordsPerBlock + row % kMma * 2 + word % 2] =
+            row < valid_rows ? src_words[i] : make_uint4(0, 0, 0, 0);
+    }
+}
+
+// Shared memory: the K tile, the V tile, and for each warp a 2 KB buffer through which P (and Q)
+// go to be read back as tensor core inputs.
+template <int kKeyTile, int kWarps>
+constexpr size_t shared_bytes_fp16() {
+    return (2 * kKeyTile * kHeadDim + kWarps * kWarpRows * kChunkKeys) * sizeof(half);
+}
+
+template <int kKeyTile, int kWarps>
 __global__ void tiled_fp16_kernel(const half* q, const half* k, const half* v, const bool* mask,
                                   half* out, AttnState state, AttnShape shape, int splits) {
-    constexpr int kChunks = kKeyTile / kKeys16;
-    __shared__ __align__(16) half k_tile[kKeyTile * kHeadDim];
-    __shared__ __align__(16) half v_tile[kKeyTile * kHeadDim];
-    __shared__ __align__(16) float s_tile[kRows16 * kKeys16];
+    constexpr int kRows = kWarps * kWarpRows;  // queries per tile
+    constexpr int kChunks = kKeyTile / kChunkKeys;
+    static_assert(kWarpRows * kChunkKeys == kMma * kHeadDim, "Q must fit in the warp's buffer");
+    static_assert(kChunks <= 8, "`keep` has 8 bits per chunk");
+
+    extern __shared__ uint4 shared_fp16[];
+    half* k_tile = reinterpret_cast<half*>(shared_fp16);
+    half* v_tile = k_tile + kKeyTile * kHeadDim;
 
     const int t = threadIdx.x;
     const int warp = t / kWarpSize;
     const int lane = t % kWarpSize;
-    const int row = lane / 2;         // for the softmax, among the warp's 16 rows
-    const int right_half = lane % 2;  // keys 0-31 or 32-63 of the chunk
-
-    // This warp's 16 x 64 part of S, also used to pass Q and O between GPU memory and registers.
-    // P overwrites S: each fp16 row of P takes the first half of the fp32 row of S it comes
-    // from, hence a stride of 128. The second half is then free, and its first float carries the
-    // factor by which to multiply that row of O.
-    float* s_warp = s_tile + warp * kMma * kKeys16;
-    half* p_warp = reinterpret_cast<half*>(s_warp);
-    constexpr int kPStride = 2 * kKeys16;
-    constexpr int kFactorCol = kKeys16 / 2;
+    half* buffer = v_tile + kKeyTile * kHeadDim + warp * kWarpRows * kChunkKeys;
 
     const int n = shape.n;
     const HeadPosition pos = head_position(shape, splits);
@@ -335,206 +380,202 @@ __global__ void tiled_fp16_kernel(const half* q, const half* k, const half* v, c
     state.m += pos.row_start;
     if (mask != nullptr) mask += static_cast<int64_t>(pos.batch) * n;
 
-    // Rescaling O row by row requires knowing which row each fragment element belongs to, and
-    // CUDA leaves that layout unspecified. So load a matrix whose elements are their own row.
-    for (int i = lane; i < kMma * kMma; i += kWarpSize) {
-        s_warp[i] = static_cast<float>(i / kMma);
-    }
-    __syncwarp();
-    FragAcc row_frag;
-    wmma::load_matrix_sync(row_frag, s_warp, kMma, wmma::mem_row_major);
-    int row_of[kAccElements];
-#pragma unroll
-    for (int e = 0; e < kAccElements; ++e) {
-        row_of[e] = static_cast<int>(row_frag.x[e]);
-    }
-    __syncwarp();
-
     for (int j0 = 0; j0 < n; j0 += kKeyTile) {  // Algorithm 1, line 5
         const bool is_first = j0 == 0;
         const bool is_last = j0 + kKeyTile >= n;
         __syncthreads();  // every warp is done with the previous tiles
-        load_rows(k + static_cast<int64_t>(j0) * kHeadDim, k_tile, kKeyTile, n - j0, t, blockDim.x);
-        load_rows(v + static_cast<int64_t>(j0) * kHeadDim, v_tile, kKeyTile, n - j0, t, blockDim.x);
+        load_blocks(k + static_cast<int64_t>(j0) * kHeadDim, k_tile, kKeyTile, n - j0, t,
+                    blockDim.x);
+        load_blocks(v + static_cast<int64_t>(j0) * kHeadDim, v_tile, kKeyTile, n - j0, t,
+                    blockDim.x);
         __syncthreads();  // tiles loaded
 
-        // Which keys to keep, for this thread's 32 columns of each chunk. Each thread checks 2
-        // keys per chunk, and __ballot_sync gives the warp all the answers as 32-bit integers:
-        // bit i is the answer of thread i.
-        unsigned keep[kChunks];
-#pragma unroll
-        for (int chunk = 0; chunk < kChunks; ++chunk) {
-            const int j = j0 + chunk * kKeys16 + lane;
-            const unsigned left = __ballot_sync(kAllLanes, keep_key(mask, j, n));
-            const unsigned right = __ballot_sync(kAllLanes, keep_key(mask, j + kWarpSize, n));
-            keep[chunk] = right_half ? right : left;
+        // Which keys to keep: this thread sees 8 columns of S per chunk, so 8 bits per chunk.
+        uint64_t keep = 0;
+        for (int bit = 0; bit < kChunks * 8; ++bit) {
+            const int j = j0 + bit / 4 * kMma + frag_col(lane, bit % 4);
+            keep |= static_cast<uint64_t>(keep_key(mask, j, n)) << bit;
         }
 
-        // Line 7. From here to the end of this loop, warps work independently: each one takes 16
+        // Line 7. From here to the end of this loop, warps work independently: each one takes 32
         // rows of the query tile, and only reads the K and V tiles.
-        for (int i0 = pos.split * kRows16 + warp * kMma; i0 < n; i0 += splits * kRows16) {
-            const int valid_rows = n - i0;  // may exceed 16
-            const int query = i0 + row;     // this thread's row for the softmax
-            const int64_t start = static_cast<int64_t>(i0) * kHeadDim;
-
-            // Line 8: load Q, O, l and m
-            half* q_warp = reinterpret_cast<half*>(s_warp);
-            load_rows(q + start, q_warp, kMma, valid_rows, lane, kWarpSize);
-            __syncwarp();
-            FragQ q_frag[kDimGroups];
+        for (int i0 = pos.split * kRows + warp * kWarpRows; i0 < n; i0 += splits * kRows) {
+            // Line 8: load Q, O, l and m.
+            // m, l and O are indexed by [2 * group + half_block] and [group]: see frag_element.
+            FragQ q_frag[kRowGroups][kDimGroups];
+            FragAcc o_frag[kRowGroups][kDimGroups];
+            float m[kRowGroups * 2];
+            float l[kRowGroups * 2];
 #pragma unroll
-            for (int c = 0; c < kDimGroups; ++c) {
-                wmma::load_matrix_sync(q_frag[c], q_warp + c * kMma, kHeadDim);
-            }
-            __syncwarp();  // s_warp is free again
-
-            // The first key tile starts from O = 0, l = 0, m = -inf. Written -FLT_MAX, because
-            // (-inf) - (-inf) is NaN.
-            float m = -FLT_MAX;
-            float l = 0.0f;
-            FragAcc o_frag[kDimGroups];
-            if (is_first) {
-#pragma unroll
-                for (int c = 0; c < kDimGroups; ++c) {
-                    wmma::fill_fragment(o_frag[c], 0.0f);
-                }
-            } else {
-                if (query < n) {
-                    m = state.m[query];
-                    l = state.l[query];
-                }
-                load_rows(state.o + start, s_warp, kMma, valid_rows, lane, kWarpSize);
+            for (int group = 0; group < kRowGroups; ++group) {
+                const int first_row = i0 + group * kMma;
+                load_blocks(q + static_cast<int64_t>(first_row) * kHeadDim, buffer, kMma,
+                            n - first_row, lane, kWarpSize);
                 __syncwarp();
 #pragma unroll
                 for (int c = 0; c < kDimGroups; ++c) {
-                    wmma::load_matrix_sync(o_frag[c], s_warp + c * kMma, kHeadDim,
-                                           wmma::mem_row_major);
+                    wmma::load_matrix_sync(q_frag[group][c], buffer + c * kBlock, kMma);
+                    wmma::fill_fragment(o_frag[group][c], 0.0f);
                 }
-                __syncwarp();
-            }
+                __syncwarp();  // the buffer is free again
 
 #pragma unroll
+                for (int half_block = 0; half_block < 2; ++half_block) {
+                    // The first key tile starts from O = 0, l = 0, m = -inf. Written -FLT_MAX,
+                    // because (-inf) - (-inf) is NaN.
+                    const int r = 2 * group + half_block;
+                    m[r] = -FLT_MAX;
+                    l[r] = 0.0f;
+                    const int query = first_row + lane / 4 + half_block * 8;
+                    if (is_first || query >= n) continue;
+                    m[r] = state.m[query];
+                    l[r] = state.l[query];
+                    const float* o_row = state.o + static_cast<int64_t>(query) * kHeadDim;
+#pragma unroll
+                    for (int c = 0; c < kDimGroups; ++c) {
+#pragma unroll
+                        for (int i = 0; i < 4; i += 2) {
+                            const float2 pair = *reinterpret_cast<const float2*>(
+                                o_row + c * kMma + frag_col(lane, i));
+                            // O is stored divided by l. Undo it: from here to the end of the
+                            // tile, O is the plain sum of exp(S - m) V.
+                            o_frag[group][c].x[frag_element(half_block, i)] = pair.x * l[r];
+                            o_frag[group][c].x[frag_element(half_block, i + 1)] = pair.y * l[r];
+                        }
+                    }
+                }
+            }
+
             for (int chunk = 0; chunk < kChunks; ++chunk) {
-                const half* k_chunk = k_tile + chunk * kKeys16 * kHeadDim;
-                const half* v_chunk = v_tile + chunk * kKeys16 * kHeadDim;
+                if (j0 + chunk * kChunkKeys >= n) break;  // nothing left but padding
+                const half* k_chunk = k_tile + chunk * kChunkKeys * kHeadDim;
+                const half* v_chunk = v_tile + chunk * kChunkKeys * kHeadDim;
 
-                // Line 9: S = Q K^T, 16 keys at a time. The scale is applied below.
+                // Line 9: S = Q K^T. Each block of K is loaded once for both groups of queries.
+                FragAcc s_frag[kRowGroups][kChunkGroups];
 #pragma unroll
-                for (int g = 0; g < kKeyGroups; ++g) {
-                    FragAcc s_frag;
-                    wmma::fill_fragment(s_frag, 0.0f);
+                for (int g = 0; g < kChunkGroups; ++g) {
+#pragma unroll
+                    for (int group = 0; group < kRowGroups; ++group) {
+                        wmma::fill_fragment(s_frag[group][g], 0.0f);
+                    }
 #pragma unroll
                     for (int c = 0; c < kDimGroups; ++c) {
                         FragKT k_frag;
-                        wmma::load_matrix_sync(k_frag, k_chunk + g * kMma * kHeadDim + c * kMma,
-                                               kHeadDim);
-                        wmma::mma_sync(s_frag, q_frag[c], k_frag, s_frag);
+                        wmma::load_matrix_sync(k_frag, k_chunk + (g * kDimGroups + c) * kBlock,
+                                               kMma);
+#pragma unroll
+                        for (int group = 0; group < kRowGroups; ++group) {
+                            wmma::mma_sync(s_frag[group][g], q_frag[group][c], k_frag,
+                                           s_frag[group][g]);
+                        }
                     }
-                    wmma::store_matrix_sync(s_warp + g * kMma, s_frag, kKeys16,
-                                            wmma::mem_row_major);
                 }
-                __syncwarp();
 
                 // Lines 10 and 11, using m_new directly instead of the max of the tile.
-                // Max of the row: this thread's 32 keys, then the other thread of the row.
-                const float* s_row = s_warp + row * kKeys16 + right_half * kColsPerThread;
-                float s[kColsPerThread];
-                float m_new = m;
+                // This thread has 4 rows of S, and 8 of the 32 keys for each.
+                const unsigned keep_chunk = static_cast<unsigned>(keep >> (chunk * 8));
 #pragma unroll
-                for (int i = 0; i < kColsPerThread; ++i) {
-                    s[i] = (keep[chunk] >> i) & 1u ? s_row[i] * kScale : -INFINITY;
-                    m_new = fmaxf(m_new, s[i]);
-                }
-                m_new = fmaxf(m_new, __shfl_xor_sync(kAllLanes, m_new, 1));
-                __syncwarp();  // S fully read, P can overwrite it
+                for (int r = 0; r < kRowGroups * 2; ++r) {
+                    const int group = r / 2;
+                    const int half_block = r % 2;
 
-                // P = exp(S - m_new). The sum uses the fp32 values.
-                half* p_row = p_warp + row * kPStride + right_half * kColsPerThread;
-                float chunk_sum = 0.0f;
+                    float m_new = m[r];
 #pragma unroll
-                for (int i = 0; i < kColsPerThread; ++i) {
-                    const float p = expf(s[i] - m_new);
-                    p_row[i] = __float2half(p);
-                    chunk_sum += p;
-                }
-                chunk_sum += __shfl_xor_sync(kAllLanes, chunk_sum, 1);
+                    for (int bit = 0; bit < 8; ++bit) {
+                        float& x = s_frag[group][bit / 4].x[frag_element(half_block, bit % 4)];
+                        x = (keep_chunk >> bit) & 1u ? x * kScaleBase2 : -INFINITY;
+                        m_new = fmaxf(m_new, x);
+                    }
+                    m_new = quad_reduce<true>(m_new);
 
-                // Line 12, first half: multiply O by exp(m - m_new), and by l if it comes from
-                // GPU memory, where it is stored divided by l. Between chunks it is not divided.
-                const float correction = expf(m - m_new);
-                if (!right_half) {
-                    s_warp[row * kKeys16 + kFactorCol] = chunk == 0 ? l * correction : correction;
-                }
-                m = m_new;
-                l = l * correction + chunk_sum;
-                __syncwarp();  // P and factors written
-                float factor[kAccElements];
+                    // P = exp(S - m_new). The sum uses the fp32 values.
+                    float sum = 0.0f;
 #pragma unroll
-                for (int e = 0; e < kAccElements; ++e) {
-                    factor[e] = s_warp[row_of[e] * kKeys16 + kFactorCol];
-                }
+                    for (int bit = 0; bit < 8; ++bit) {
+                        float& x = s_frag[group][bit / 4].x[frag_element(half_block, bit % 4)];
+                        x = exp2f(x - m_new);
+                        sum += x;
+                    }
+                    sum = quad_reduce<false>(sum);
+
+                    // Correct what was accumulated with the old max
+                    const float correction = exp2f(m[r] - m_new);
+                    m[r] = m_new;
+                    l[r] = l[r] * correction + sum;
 #pragma unroll
-                for (int c = 0; c < kDimGroups; ++c) {
+                    for (int c = 0; c < kDimGroups; ++c) {
 #pragma unroll
-                    for (int e = 0; e < kAccElements; ++e) {
-                        o_frag[c].x[e] *= factor[e];
+                        for (int i = 0; i < 4; ++i) {
+                            o_frag[group][c].x[frag_element(half_block, i)] *= correction;
+                        }
+                    }
+
+                    // Only P goes through shared memory, in fp16
+#pragma unroll
+                    for (int bit = 0; bit < 8; bit += 2) {
+                        const FragAcc& p = s_frag[group][bit / 4];
+                        half* block = buffer + (group * kChunkGroups + bit / 4) * kBlock;
+                        const int row = lane / 4 + half_block * 8;
+                        *reinterpret_cast<half2*>(block + row * kMma + frag_col(lane, bit % 4)) =
+                            __floats2half2_rn(p.x[frag_element(half_block, bit % 4)],
+                                              p.x[frag_element(half_block, bit % 4 + 1)]);
                     }
                 }
+                __syncwarp();  // P written
 
-                // Line 12, second half: O += P V
+                // Line 12: O += P V. Each block of V is loaded once for both groups of queries.
 #pragma unroll
-                for (int g = 0; g < kKeyGroups; ++g) {
-                    FragP p_frag;
-                    wmma::load_matrix_sync(p_frag, p_warp + g * kMma, kPStride);
+                for (int g = 0; g < kChunkGroups; ++g) {
+                    FragP p_frag[kRowGroups];
+#pragma unroll
+                    for (int group = 0; group < kRowGroups; ++group) {
+                        wmma::load_matrix_sync(p_frag[group],
+                                               buffer + (group * kChunkGroups + g) * kBlock, kMma);
+                    }
 #pragma unroll
                     for (int c = 0; c < kDimGroups; ++c) {
                         FragV v_frag;
-                        wmma::load_matrix_sync(v_frag, v_chunk + g * kMma * kHeadDim + c * kMma,
-                                               kHeadDim);
-                        wmma::mma_sync(o_frag[c], p_frag, v_frag, o_frag[c]);
+                        wmma::load_matrix_sync(v_frag, v_chunk + (g * kDimGroups + c) * kBlock,
+                                               kMma);
+#pragma unroll
+                        for (int group = 0; group < kRowGroups; ++group) {
+                            wmma::mma_sync(o_frag[group][c], p_frag[group], v_frag,
+                                           o_frag[group][c]);
+                        }
                     }
                 }
                 __syncwarp();  // P fully read, the next chunk can overwrite it
             }
 
-            // Line 12, end: divide by l, then write O through s_warp
-            if (!right_half) s_warp[row] = inverse_sum(l, is_last);
-            __syncwarp();
-            float inv_l[kAccElements];
+            // Lines 12 and 13: divide O by l, then write O, l and m
 #pragma unroll
-            for (int e = 0; e < kAccElements; ++e) {
-                inv_l[e] = s_warp[row_of[e]];
-            }
-            __syncwarp();  // read before the stores below overwrite it
-#pragma unroll
-            for (int c = 0; c < kDimGroups; ++c) {
-#pragma unroll
-                for (int e = 0; e < kAccElements; ++e) {
-                    o_frag[c].x[e] *= inv_l[e];
+            for (int r = 0; r < kRowGroups * 2; ++r) {
+                const int group = r / 2;
+                const int half_block = r % 2;
+                const int query = i0 + group * kMma + lane / 4 + half_block * 8;
+                if (query >= n) continue;
+                if (lane % 4 == 0) {  // the 4 threads of the row have the same values
+                    state.m[query] = m[r];
+                    state.l[query] = l[r];
                 }
-                wmma::store_matrix_sync(s_warp + c * kMma, o_frag[c], kHeadDim,
-                                        wmma::mem_row_major);
-            }
-            __syncwarp();
-            if (is_last) {  // the final output, in fp16
-                for (int i = lane; i < kMma * kHeadDim; i += kWarpSize) {
-                    if (i / kHeadDim < valid_rows) out[start + i] = __float2half(s_warp[i]);
-                }
-            } else {  // a partial result, in fp32 and 16 bytes at a time
-                constexpr int kWordsPerRow = kHeadDim / 4;
-                const uint4* src = reinterpret_cast<const uint4*>(s_warp);
-                uint4* dst = reinterpret_cast<uint4*>(state.o + start);
-                for (int i = lane; i < kMma * kWordsPerRow; i += kWarpSize) {
-                    if (i / kWordsPerRow < valid_rows) dst[i] = src[i];
+                const float inv_l = inverse_sum(l[r], is_last);
+                const int64_t start = static_cast<int64_t>(query) * kHeadDim;
+#pragma unroll
+                for (int c = 0; c < kDimGroups; ++c) {
+#pragma unroll
+                    for (int i = 0; i < 4; i += 2) {
+                        const float x = o_frag[group][c].x[frag_element(half_block, i)] * inv_l;
+                        const float y = o_frag[group][c].x[frag_element(half_block, i + 1)] * inv_l;
+                        const int64_t col = start + c * kMma + frag_col(lane, i);
+                        if (is_last) {  // the final output, in fp16
+                            *reinterpret_cast<half2*>(out + col) = __floats2half2_rn(x, y);
+                        } else {
+                            *reinterpret_cast<float2*>(state.o + col) = make_float2(x, y);
+                        }
+                    }
                 }
             }
-
-            // Line 13
-            if (!right_half && query < n) {
-                state.m[query] = m;
-                state.l[query] = l;
-            }
-            __syncwarp();  // s_warp fully read, the next queries can overwrite it
         }
     }
 }
@@ -559,44 +600,56 @@ void check_cuda(cudaError_t err, const char* name) {
 }
 
 // How many blocks should share each head. The GPU runs blocks in waves, and a last wave that is
-// almost empty wastes time. But every split reloads K and V, so take the smallest number that
-// reaches 95% of the best occupancy (num_splits_heuristic_fwd in the authors' v1.0.9).
+// almost empty wastes time, so more and smaller blocks can help. But each block reloads K and V,
+// which costs about 1/5 of the memory traffic of one query tile. Estimate the time for each
+// number of splits and keep the best one. (The authors' num_splits_heuristic_fwd only looks at
+// how full the waves are, not at the reloads or at splits that get more tiles than others.)
 int choose_splits(int64_t heads, int64_t tiles_per_head, int blocks_per_core) {
     int device = 0;
     int cores = 0;
     check_cuda(cudaGetDevice(&device), "cudaGetDevice");
     check_cuda(cudaDeviceGetAttribute(&cores, cudaDevAttrMultiProcessorCount, device),
                "cudaDeviceGetAttribute");
-    const int max_splits = static_cast<int>(std::min<int64_t>(30, tiles_per_head));
-    const auto occupancy = [&](int splits) {
-        const double waves = static_cast<double>(heads * splits) / (cores * blocks_per_core);
-        return waves / std::ceil(waves);
-    };
-    double best = 0.0;
-    for (int splits = 1; splits <= max_splits; ++splits) best = std::max(best, occupancy(splits));
-    int splits = 1;
-    while (occupancy(splits) < 0.95 * best) ++splits;
-    return splits;
+    int best = 1;
+    double best_time = 0.0;
+    for (int splits = 1; splits <= std::min<int64_t>(30, tiles_per_head); ++splits) {
+        const double waves =
+            std::ceil(static_cast<double>(heads * splits) / (cores * blocks_per_core));
+        const double tiles_per_block = std::ceil(static_cast<double>(tiles_per_head) / splits);
+        const double time = waves * (tiles_per_block + 0.2);
+        if (splits == 1 || time < best_time) {
+            best = splits;
+            best_time = time;
+        }
+    }
+    return best;
 }
 
 // Catches a launch that was refused (bad grid size...). Errors inside a running kernel,
 // such as an invalid address, only show up at the next synchronisation.
 void check_launch(const char* name) { check_cuda(cudaGetLastError(), name); }
 
-template <int kKeyTile>
+template <int kKeyTile, int kWarps>
 void launch_fp16(const half* q, const half* k, const half* v, const bool* mask, half* out,
                  AttnState state, AttnShape shape, cudaStream_t stream) {
     constexpr int kThreads = kWarps * kWarpSize;
+    constexpr int kRows = kWarps * kWarpRows;
+    constexpr size_t kSharedBytes = shared_bytes_fp16<kKeyTile, kWarps>();
+    const auto kernel = tiled_fp16_kernel<kKeyTile, kWarps>;
+    if (kSharedBytes > 48 * 1024) {  // CUDA wants an explicit request above 48 KB
+        check_cuda(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                        static_cast<int>(kSharedBytes)),
+                   "cudaFuncSetAttribute");
+    }
     int blocks_per_core = 0;
-    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-                   &blocks_per_core, tiled_fp16_kernel<kKeyTile>, kThreads, 0),
+    check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_core, kernel, kThreads,
+                                                             kSharedBytes),
                "cudaOccupancyMaxActiveBlocksPerMultiprocessor");
     if (blocks_per_core == 0) throw std::runtime_error("tiled_fp16: does not fit on this GPU");
     const int64_t heads = static_cast<int64_t>(shape.batch) * shape.heads;
-    const int splits = choose_splits(heads, (shape.n + kRows16 - 1) / kRows16, blocks_per_core);
+    const int splits = choose_splits(heads, (shape.n + kRows - 1) / kRows, blocks_per_core);
     const unsigned grid = checked_grid(heads * splits);
-    tiled_fp16_kernel<kKeyTile><<<grid, kThreads, 0, stream>>>(q, k, v, mask, out, state, shape,
-                                                               splits);
+    kernel<<<grid, kThreads, kSharedBytes, stream>>>(q, k, v, mask, out, state, shape, splits);
     check_launch("tiled_fp16");
 }
 
@@ -625,11 +678,14 @@ void launch_tiled_fp32(const float* q, const float* k, const float* v, const boo
 void launch_tiled_fp16(const half* q, const half* k, const half* v, const bool* mask, half* out,
                        AttnState state, AttnShape shape, int key_tile, cudaStream_t stream) {
     if (is_empty(shape)) return;
-    if (key_tile == 64) {
-        launch_fp16<64>(q, k, v, mask, out, state, shape, stream);
-    } else if (key_tile == 128) {
-        launch_fp16<128>(q, k, v, mask, out, state, shape, stream);
+    // Enough warps to keep a T4 core busy: 8, in two blocks if the tiles are small enough.
+    if (key_tile == 64) {  // 24 KB per block
+        launch_fp16<64, 4>(q, k, v, mask, out, state, shape, stream);
+    } else if (key_tile == 128) {  // 48 KB
+        launch_fp16<128, 8>(q, k, v, mask, out, state, shape, stream);
+    } else if (key_tile == 192) {  // 64 KB, all the shared memory of a T4 core
+        launch_fp16<192, 8>(q, k, v, mask, out, state, shape, stream);
     } else {
-        throw std::invalid_argument("key_tile must be 64 or 128");
+        throw std::invalid_argument("key_tile must be 64, 128 or 192");
     }
 }

@@ -67,7 +67,8 @@ at::Tensor attention_forward(const at::Tensor& q_in, const at::Tensor& k_in,
     const at::ScalarType type = q_in.scalar_type();
     TORCH_CHECK(type == at::kHalf || type == at::kFloat,
                 "q, k and v must be float16 or float32, got ", type);
-    TORCH_CHECK(key_tile == 64 || key_tile == 128, "key_tile must be 64 or 128, got ",
+    TORCH_CHECK(key_tile == 64 || key_tile == 128 || key_tile == 192,
+                "key_tile must be 64, 128 or 192, got ",
                 key_tile);
 
     at::Tensor mask;  // must outlive the launch call
