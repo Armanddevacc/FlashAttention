@@ -246,11 +246,11 @@ def make_inputs(batch, heads, N, dtype, device):
 
 def adapt_inputs(attn, qkv, grad, mask):
     """The same data in the layout this module computes on: (inputs, grad, mask)."""
+    if isinstance(attn, NaiveAttention):  # it computes on q, k and v as they are
+        x, mask = attn.prepare(*qkv, mask)
+        return x, grad, mask
     grad = grad.transpose(1, 2)
-    if isinstance(attn, NaiveAttention):
-        grad = grad.contiguous()
-    else:  # without the padding
-        grad = grad.flatten(0, 1) if mask is None else grad[mask]
+    grad = grad.flatten(0, 1) if mask is None else grad[mask]  # without the padding
     with torch.no_grad():
         x, mask = attn.prepare(*qkv, mask)
     return x.requires_grad_(), grad, mask
