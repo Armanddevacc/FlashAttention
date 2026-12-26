@@ -39,7 +39,7 @@ python3 -m uv venv --clear --python 3.10 .venv-2022
 python3 -m uv pip install -q --python .venv-2022/bin/python "numpy<2" \
     "torch==1.12.1+cu116" --extra-index-url https://download.pytorch.org/whl/cu116 \
     --index-strategy unsafe-best-match
-.venv-2022/bin/python $CODE/bench.py tables --variants naive --out results/tables_naive_torch-1.12.1.csv "$@"
+.venv-2022/bin/python $CODE/bench.py tables --variants naive naive_matmul --out results/tables_naive_torch-1.12.1.csv "$@"
 
 echo "== Done: copy $PWD/results-a100.tar.gz to your computer, then terminate the machine"
 sleep 1 # let tee finish writing the log

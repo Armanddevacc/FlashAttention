@@ -1,8 +1,9 @@
 import math
 
+import pytest
 import torch
 import torch.nn.functional as F
-from reference import NaiveAttention
+from reference import NaiveAttention, NaiveMatmulAttention
 
 
 def test_naive_matches_pytorch():
@@ -26,7 +27,8 @@ def authors_attention_ref(q, k, v, mask):
     return out.transpose(1, 2)
 
 
-def test_naive_matches_the_authors_reference():
+@pytest.mark.parametrize("module", [NaiveAttention, NaiveMatmulAttention])
+def test_naive_matches_the_authors_reference(module):
     torch.manual_seed(0)
     qkv = [
         torch.randn(2, 4, 100, 64, dtype=torch.float64, requires_grad=True)
@@ -36,7 +38,7 @@ def test_naive_matches_the_authors_reference():
     dout = torch.randn(2, 4, 100, 64, dtype=torch.float64)
 
     expected = authors_attention_ref(*qkv, mask)
-    out = NaiveAttention()(*qkv, mask)
+    out = module()(*qkv, mask)
     torch.testing.assert_close(out, expected)
 
     expected_grads = torch.autograd.grad(expected, qkv, dout)

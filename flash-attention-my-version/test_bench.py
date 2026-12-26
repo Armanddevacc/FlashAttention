@@ -25,6 +25,20 @@ def test_speedup_is_computed_round_by_round():
     assert flash["paper"] == 2.5
 
 
+def test_only_flash_is_compared_with_the_paper():
+    results = {
+        "naive": fake_result([6.0, 6.0]),
+        "naive_matmul": fake_result([4.0, 4.0]),
+        "flash": fake_result([2.0, 2.0]),
+    }
+    naive, matmul, flash = bench.summarize(results, paper=2.5)
+    assert matmul["speedup"] == 1.5 and "paper" not in matmul
+    assert flash["speedup"] == 3.0 and flash["paper"] == 2.5
+    assert flash["speedup_over_matmul"] == 2.0
+    for row in (naive, matmul, flash):
+        bench.print_row({"setting": "", "pass": "", "N": 1, **row})
+
+
 def test_cpu_bound_rows_are_marked():
     results = {
         "naive": fake_result([1.9, 1.9], launch=1.8),
@@ -64,7 +78,7 @@ def test_out_of_memory_keeps_the_other_variants():
 
 def test_speed_on_cpu(tmp_path):
     rows = bench.run_speed(
-        ["naive"],
+        ["naive", "naive_matmul"],
         [32],
         batch=2,
         heads=2,
@@ -76,7 +90,7 @@ def test_speed_on_cpu(tmp_path):
         paper_speedups={("mask only", "forward"): {32: 2.0}},
         paper_times={("mask only", "forward", "naive"): {32: 5.0}},
     )
-    assert len(rows) == len(bench.SETTINGS) * len(bench.PASSES)
+    assert len(rows) == 2 * len(bench.SETTINGS) * len(bench.PASSES)
     compared = [(r["setting"], r["pass"]) for r in rows if "paper_ms" in r]
     assert compared == [("mask only", "forward")]
 

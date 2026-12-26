@@ -32,7 +32,7 @@ from functools import partial
 from pathlib import Path
 
 import torch
-from reference import NaiveAttention
+from reference import NaiveAttention, NaiveMatmulAttention
 
 REPO = Path(__file__).resolve().parent.parent
 
@@ -43,7 +43,8 @@ SETTINGS = {
     "mask + dropout": (True, 0.1),
 }
 PASSES = ("forward", "forward + backward")
-VARIANTS = ("naive", "flash")
+# naive is the authors' baseline, the one to compare with the paper; naive_matmul is a faster one
+VARIANTS = ("naive", "naive_matmul", "flash")
 
 # Speedups over naive on a T4, read off Figure 8 of the paper: (setting, pass) -> N -> speedup
 PAPER_T4 = {
@@ -231,6 +232,8 @@ def measure(fns, rounds=5, reps=20, warmup=20):
 def make_attention(variant, dropout_p=0.0):
     if variant == "naive":
         return NaiveAttention(dropout_p=dropout_p)
+    if variant == "naive_matmul":
+        return NaiveMatmulAttention(dropout_p=dropout_p)
     from attn import FlashAttention  # here, so that naive runs without the extension
 
     return FlashAttention(dropout_p=dropout_p)
@@ -246,11 +249,14 @@ def make_inputs(batch, heads, N, dtype, device):
 
 def adapt_inputs(attn, qkv, grad, mask):
     """The same data in the layout this module computes on: (inputs, grad, mask)."""
-    if isinstance(attn, NaiveAttention):  # it computes on q, k and v as they are
+    if isinstance(attn, NaiveMatmulAttention):  # it computes on q, k and v as they are
         x, mask = attn.prepare(*qkv, mask)
         return x, grad, mask
     grad = grad.transpose(1, 2)
-    grad = grad.flatten(0, 1) if mask is None else grad[mask]  # without the padding
+    if isinstance(attn, NaiveAttention):
+        grad = grad.contiguous()
+    else:  # without the padding
+        grad = grad.flatten(0, 1) if mask is None else grad[mask]
     with torch.no_grad():
         x, mask = attn.prepare(*qkv, mask)
     return x.requires_grad_(), grad, mask
@@ -274,7 +280,8 @@ def forward_backward(attn, qkv, mask, grad):
 def summarize(results, paper):
     """
     One dict per variant. Median, mean and std are over the rounds, and so are the speedups over
-    naive. cpu_bound: launching takes most of the time, so the GPU waits for the CPU.
+    naive. Only flash is compared with the paper, and it also gets its speedup over naive_matmul.
+    cpu_bound: launching takes most of the time, so the GPU waits for the CPU.
     """
     rows = []
     for name, result in results.items():
@@ -298,7 +305,12 @@ def summarize(results, paper):
             row["speedup"] = statistics.median(speedups)
             row["speedup_min"] = min(speedups)
             row["speedup_max"] = max(speedups)
-            row["paper"] = paper
+            if name == "flash":
+                row["paper"] = paper
+        if name == "flash" and results.get("naive_matmul"):
+            row["speedup_over_matmul"] = statistics.median(
+                a / b for a, b in zip(results["naive_matmul"]["times"], times)
+            )
         rows.append(row)
     return rows
 
@@ -320,9 +332,11 @@ def print_row(row):
         line += f"  mean {row['mean_ms']:.3f}, paper {row['paper_ms']} ms ({gap:+.0%})"
     if "speedup" in row:
         line += f"  x{row['speedup']:.2f} [{row['speedup_min']:.2f}, {row['speedup_max']:.2f}]"
-        if row["paper"]:
+        if row.get("paper"):
             gap = row["speedup"] / row["paper"] - 1
             line += f"  paper x{row['paper']:.1f} ({gap:+.0%})"
+    if "speedup_over_matmul" in row:
+        line += f"  over matmul x{row['speedup_over_matmul']:.2f}"
     print(line, flush=True)
 
 
