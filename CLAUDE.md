@@ -18,7 +18,13 @@ The kernel is written by hand to learn CUDA: explain, review, and build tests or
 .venv/bin/python -m pytest flash-attention-my-version/test_attn.py::test_naive_matches_pytorch -v
 ```
 
-There is no build step yet; milestone A2 adds a `setup.py` using `CUDAExtension`.
+Build the CUDA extension (GPU machine only; the `.so` lands next to `attn.py`):
+
+```bash
+cd flash-attention-my-version && python3 setup.py build_ext --inplace
+```
+
+`test_ext.py` tests it, and is skipped on machines without a GPU.
 
 ## Where code runs
 
@@ -30,7 +36,7 @@ There is no build step yet; milestone A2 adds a `setup.py` using `CUDAExtension`
 - `flash-attention-my-version/`: our code. The directory name has hyphens, so it is not an importable package. Modules import each other by bare name (`from reference import NaiveAttention`); pytest handles this, and the notebook adds the directory to `sys.path`.
   - `reference.py`: `NaiveAttention`, both the correctness reference and the speed baseline.
   - `bench.py`: `time_gpu` (warm-up, plus `cuda.synchronize` around each call) and `time_cpu`. Both return (mean, median, stdev) in ms.
-  - `attn.py`, `csrc/attn.cu`, `csrc/attn_api.cpp`: currently empty. Planned as the `autograd.Function` and module, the kernel, and the pybind11 binding.
+  - `csrc/attn.cu` (kernels), `csrc/attn.h` (launch functions), `csrc/attn_api.cpp` (tensor checks and pybind11 binding, module `attn_cuda`), `attn.py` (`autograd.Function` and module). They hold a placeholder elementwise square until A3 replaces it with attention.
 - `flash-attention-1.0.9/`: the authors' official release, for reference only. It is gitignored, so it is absent from fresh clones and from Kaggle. Useful entry points: `attention_ref` in `benchmarks/benchmark_flash_attention.py`, `csrc/flash_attn/src/fmha_{fprop,dgrad}_kernel_1xN*.h`, and `tests/test_flash_attn.py`.
 
 ## Constraints that span files
