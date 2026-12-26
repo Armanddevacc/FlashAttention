@@ -30,6 +30,12 @@ Everything for A5 (build, tests, benchmarks) on a rented A100:
 bash flash-attention-my-version/run_a100.sh   # options go to bench.py, e.g. --seq-lens 128 1024
 ```
 
+BERT-large for A6, on 8 A100s. The commands and settings are at the top of the script:
+
+```bash
+bash flash-attention-my-version/run_bert.sh speed flash   # or: build, data, train; nvidia or flash
+```
+
 Build the CUDA extension (GPU machine only; the `.so` lands next to `attn.py`):
 
 ```bash
@@ -49,6 +55,7 @@ cd flash-attention-my-version && python3 setup.py build_ext --inplace
 - `flash-attention-my-version/`: our code. The directory name has hyphens, so it is not an importable package. Modules import each other by bare name (`from reference import NaiveAttention`); pytest handles this, and the notebook adds the directory to `sys.path`.
   - `reference.py`: `NaiveAttention`, both the correctness reference and the speed baseline (the authors' `einsum` version), and `NaiveMatmulAttention`, a faster naive.
   - `bench.py`: the only place where we time anything. `measure` makes the variants (`naive`, `naive_matmul`, `flash`) take turns, because the T4 slows down as it heats up: never time all of naive and then all of flash. Speedups are computed round by round. Like the authors' timer, `time_block` synchronizes around a block of calls, never around each call. Rows marked `cpu_bound` (naive at small N) measure the host CPU, not the GPU. Results go to `results/*.csv` with the commit, GPU, PyTorch version, clock and temperature.
+  - `run_bert.sh` and `bert_results.py` (A6): run Nvidia's and the authors' MLPerf code as published, each in its own 2021/2022 image, and summarise the logs. They use neither `csrc/` nor `bench.py`. The plan is to run only `flash` and compare it with Nvidia's published logs (`results/bert/published_mlperf.csv`), so never call that a same-machine comparison. Always report sequences per second next to the minutes to 72.0%: in the published logs, 1.063× of the 1.155× is speed, the rest is fewer samples needed.
   - `csrc/` and `flash_attn_interface.py`: the authors' code at commit `bd60750e` (4 June 2022, Apache 2.0), unmodified; module `flash_attn_cuda`. `csrc/cutlass` is a git submodule, which `setup.py` downloads if it is missing.
   - `attn.py` (`FlashAttention`) and `reference.py` share three methods: `prepare` converts q, k, v and the mask to the layout the module computes on (the authors' packed one; unchanged for `NaiveMatmulAttention`), `attend` computes, `forward` does both. `bench.py` times `attend` only, as the authors do.
 - **Reference version of the paper:** Figure 8 was almost certainly measured with commit `bd60750e` of github.com/Dao-AILab/flash-attention, not 1.0.9. Its backward has a race condition on dQ, fixed on 25 June (`ea38d3d2`): do not train with it before applying the fix. The tests skip dQ for this reason.

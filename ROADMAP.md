@@ -64,7 +64,7 @@ The first two tables give speedup over naive, read off the charts, so they are a
 | Nvidia MLPerf 1.1 | 20.0 ± 1.5 |
 | FlashAttention | 17.4 ± 1.4 |
 
-That is 1.15× faster. Our goal is the same result with our kernel: beat Nvidia's code, rerun on the same machine, by 15%.
+That is 1.15× faster. Our goal is the same result: beat Nvidia's published result by 15%. Only about 6% of it is speed, see A6.
 
 **What "match" means for the figures:** each speedup within 10% of the paper. Report every bar, including misses, with an explanation. This is demanding for a first kernel, because the authors started from Nvidia's optimised code. So also time the official `flash-attention-1.0.9` on the same GPU, if it builds: if it misses the paper's number too, the cause is the setup, not our kernel.
 
@@ -109,34 +109,56 @@ That is 1.15× faster. Our goal is the same result with our kernel: beat Nvidia'
 
 **A6. BERT-large, 15% faster than MLPerf 1.1** (the headline result)
 
-What makes it possible: both sets of training code are public, with a configuration for one machine with 8 A100s and the paper's batch size (8 × 56 = 448). Nvidia's README also has a script for the data and the starting checkpoint.
-- Baseline: [Nvidia, MLPerf 1.1](https://github.com/mlcommons/training_results_v1.1/tree/main/NVIDIA/benchmarks/bert/implementations/pytorch)
-- FlashAttention: [the authors' MLPerf 2.0 submission](https://github.com/mlcommons/training_results_v2.0/tree/main/HazyResearch/benchmarks/bert/implementations/pytorch). It is the closest public version to the paper's, not necessarily identical.
+MLPerf is a speed competition: model, data, starting checkpoint and target accuracy are fixed, and the score is the training time. Both training codes are public PyTorch, so we write no BERT ourselves. Batch size: 8 × 56 = 448.
 
-**The 15% is probably not all attention.** The authors' configuration also turns on other optimisations that Nvidia's does not, such as computing the last layer only for the tokens needed and a fused MLP. In Table 7, their attention is only about 5% faster than Nvidia's at N = 512. So measure three versions:
+| Version | Code | Image |
+|---|---|---|
+| `nvidia` | [Nvidia, MLPerf 1.1](https://github.com/mlcommons/training_results_v1.1/tree/main/NVIDIA/benchmarks/bert/implementations/pytorch), the record to beat | `nvcr.io/nvidia/pytorch:21.09-py3` |
+| `flash` | [The FlashAttention authors, MLPerf 2.0](https://github.com/mlcommons/training_results_v2.0/tree/main/HazyResearch/benchmarks/bert/implementations/pytorch) | `nvcr.io/nvidia/pytorch:22.04-py3` |
 
-| Version | Shows |
-|---|---|
-| 1. Nvidia MLPerf 1.1 | The record to beat |
-| 2. Authors' code, their kernel | Whether we can reproduce the paper |
-| 3. Authors' code, **our kernel** | Our headline result |
+**We run only `flash`, and compare it with Nvidia's published logs.** The paper's two numbers also come from different machines (Nvidia's own server and an Azure one). There is no third version with our kernel, since ours is now the authors'.
 
-1 against 3 is the 15% claim. 2 against 3 shows how good our kernel is.
+**The 15% is mostly not speed.** Both teams published the logs of 10 runs, and they give the numbers of Table 1 (20.0 and 17.3 minutes). `bert_results.py` splits them:
 
-Steps, moving to a more expensive machine only when the previous step works:
-1. **T4:** add the packed input the authors' code uses (all real tokens in one tensor, plus the start position of each sentence). Test it against their `stream_attn` function.
-2. **Cheap CPU machine:** prepare the data once and keep it on storage the GPU machine can reach. The raw Wikipedia dump alone is 75 GB uncompressed.
-3. **One A100:** build both 2022 environments and run all three versions for a few hundred steps. Compare time per step and loss. Continue only if version 3 is faster than version 1.
-4. **8×A100-80GB:** one full run of each version, then repeat 1 and 3 five times each.
+| | nvidia | flash | Ratio |
+|---|---|---|---|
+| Sequences per second | 2308 | 2453 | **1.063×** |
+| Samples needed to reach 72.0% | 2.78M | 2.55M | 1.088× |
+| Minutes | 20.0 | 17.3 | 1.155× |
 
-Budget: Lambda lists this machine at about $14.32 per hour (December 2026; confirm before renting). Twelve or so runs of about 20 minutes make 4 hours. Allowing as much again for setup and failures gives **8 hours, roughly $115**, plus storage and the single-GPU work.
+- The kernel cannot change how many samples are needed. The learning rate (3.5e-4 for Nvidia, 3.75e-4 for the authors) and chance can.
+- Even the 6% is not all attention: the authors also compute the last layer only for the tokens needed, and fuse the MLP and the dropout + LayerNorm. PyTorch is newer too.
+- So expect about 1.06× in the short runs. That is a success, not a failure to reach 1.15×.
+
+Steps, all in `run_bert.sh` (settings are at the top of the file):
+1. **Cheap CPU machine outside China**, `nvidia` image, about 200 GB of disk: `build nvidia`, then `data`. It also packs the code and Python packages of both versions. Google Drive, which holds the files, is blocked in China, and GitHub is unreliable there. We use one text chunk in 10, about 15.7M samples; a run reads at most 4.5M. The published runs used all the text: say so in the report. This should not affect the speed, since the chunks are spread evenly.
+2. Rent the 8×A100 with the `flash` image and `--shm-size=32g`, and run `check flash`: GPUs free, NVLink working, enough shared memory. If it fails, delete the machine and take another. Then copy this repository and the folders that `data` lists at the end (roughly 20 GB, estimated).
+3. `build flash`, then `speed flash 2`. Check that the first evaluation is near 0.37, as in all 20 published logs, and compare the speed with the authors' 2453 sequences per second:
+   - Close to it: the machine performs like theirs, so comparing with Nvidia's published 2308 is reasonable.
+   - Far from it: the machine is different. Run `build nvidia` and `speed nvidia 2` on it too (`nvidia` image), or conclude nothing about the gain.
+4. `train flash 5`. Copy `results/bert/` before deleting the machine.
+
+**Budget** on an 8×A100-40GB found at $4.279 per hour (December 2026), counting 2 minutes of start-up per run:
+
+| | 5 runs | 10 runs |
+|---|---|---|
+| Setting up the container (guess) | 0.75 h | 0.75 h |
+| 2 short runs | 0.2 h | 0.2 h |
+| Full runs | 1.6 h | 3.2 h |
+| Total | 2.6 h, **$11** | 4.2 h, **$18** |
+| With 50% margin | 3.9 h, **$16** | 6.3 h, **$27** |
+
+Bandwidth, storage and the CPU machine are extra. Running both versions, 5 times each, would cost about $23, or $34 with margin.
 
 Watch out for:
-- Runs vary by about ±1.5 minutes and the gap is only 2.6. One run each proves nothing, so also report time per step, which is much more stable.
+- **The baseline is not from our machine.** The expected gain in speed is only 6%, and another CPU, cooling or power limit can change the speed as much. Write "compared with Nvidia's published result", never "on the same machine".
+- **40 GB instead of the paper's 80 GB.** Nobody published this batch size on 40 GB. Our estimate, from the length of real sequences (about 200 tokens on average, not 512): 30 to 35 GB for `nvidia`, which stores the attention matrices, and 18 to 23 GB for `flash`. So `flash` should fit easily; `nvidia` is tight. If one does not fit, `ACCUM=2` keeps the same global batch but is slower, so it can only be compared with runs that use it too.
+- Runs vary by about ±1.5 minutes and the gap is 2.7. With 5 runs against Nvidia's 10, the uncertainty on the gap is about ±0.8 minutes.
+- The authors' submission has the race condition on dQ (no `__syncthreads()` before `smem_dq.store`). It still reached 72.0% in all 10 published runs. Run it unmodified, and say so.
 - The paper gives a learning rate of 3.75e-3, but the authors' configuration uses 3.75e-4. Use the configuration.
 
-- *Done when:* version 3 reaches 72.0% accuracy, and its mean time is compared with version 1 on the same machine, with the spread.
-- *Fallback without 8 GPUs:* the time-per-step comparison from step 3. It shows the speedup but not the time to reach 72.0%, so say so.
+- *Done when:* `flash` reaches 72.0%, and its mean, spread, speed and samples are next to both published results.
+- *Fallback:* the short runs of step 3 only. They show the speedup but not the time to reach 72.0%, so say so.
 
 ## Titouan: application
 
@@ -179,7 +201,7 @@ The main handoff is **A3 to T4**: the forward kernel is enough for the demo, so 
 
 ## If time runs short
 
-Drop in this order: live feed (keep recorded video), Figure 5 on A100, full 8-GPU BERT runs (keep the one-GPU comparison), all BERT, dropout in the kernel, backward kernel.
+Drop in this order: live feed (keep recorded video), Figure 5 on A100, full BERT runs (keep the short ones), all BERT, dropout in the kernel, backward kernel.
 
 BERT needs the backward kernel and dropout, so it is the first big result at risk if A4 is late.
 
@@ -192,9 +214,9 @@ BERT needs the backward kernel and dropout, so it is the first big result at ris
 | Backward kernel takes too long | The demo depends only on forward; train with naive or SDPA |
 | Our kernel is correct but misses the 10% target | Compare with official 1.0.9; report the gap and profile it |
 | Free GPU sessions expire | Script the build; save results and checkpoints outside the session |
-| A100 cost or access | Do A5 and the one-GPU part of A6 in one prepared session; rent 8 GPUs only after that |
-| 2022 training code no longer builds | Try it early on one A100, before our kernel is finished |
-| Our kernel is slower than Nvidia's inside BERT | Version 2 still reproduces the paper; report version 3 as measured |
+| A100 cost or access | Prepare the BERT data on a CPU machine; do the full runs only if the short ones work |
+| 2022 training code no longer builds | Use the original images; `run_bert.sh build` stops if the result does not import |
+| 56 sequences do not fit in 40 GB | `ACCUM=2` for both versions, or rent 80 GB GPUs |
 | Kaggle gives two T4s | Benchmark on one only and record its name with each result |
 
 ## To settle between you
