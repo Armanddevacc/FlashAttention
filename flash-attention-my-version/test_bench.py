@@ -4,9 +4,10 @@ import bench
 import torch
 
 
-def fake_result(rounds):
+def fake_result(rounds, launch=0.1):
     return {
         "times": rounds,
+        "launch": [launch] * len(rounds),
         "clock": [1000.0] * len(rounds),
         "temperature": [50.0] * len(rounds),
     }
@@ -15,13 +16,29 @@ def fake_result(rounds):
 def test_speedup_is_computed_round_by_round():
     # The GPU is twice as slow in the last round: the speedup must not see it.
     results = {
-        "naive": fake_result([[4.0, 4.0], [4.0, 4.0], [8.0, 8.0]]),
-        "flash": fake_result([[2.0, 2.0], [2.0, 2.0], [4.0, 4.0]]),
+        "naive": fake_result([4.0, 4.0, 8.0]),
+        "flash": fake_result([2.0, 2.0, 4.0]),
     }
     naive, flash = bench.summarize(results, paper=2.5)
     assert "speedup" not in naive
     assert flash["speedup"] == flash["speedup_min"] == flash["speedup_max"] == 2.0
     assert flash["paper"] == 2.5
+
+
+def test_cpu_bound_rows_are_marked():
+    results = {
+        "naive": fake_result([1.9, 1.9], launch=1.8),
+        "flash": fake_result([1.9, 1.9], launch=0.2),
+    }
+    naive, flash = bench.summarize(results, paper=None)
+    assert naive["cpu_bound"] and not flash["cpu_bound"]
+
+
+def test_the_gpu_is_not_drained_between_calls(monkeypatch):
+    events = []
+    monkeypatch.setattr(bench, "synchronize", lambda: events.append("sync"))
+    bench.time_block(lambda: events.append("call"), reps=3)
+    assert events == ["sync", "call", "call", "call", "sync"]
 
 
 def test_measure_alternates_the_variants():

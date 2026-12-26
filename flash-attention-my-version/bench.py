@@ -10,6 +10,12 @@ GPU clocks drop as the card heats up, so timing all of naive and then all of fla
 two different speeds. Here the variants take turns within each configuration, and the speedup is
 computed separately for each round.
 
+The authors' timer (torch.utils.benchmark) waits for the GPU before and after a block of calls, not
+around each one, so the CPU launches the next call while the GPU still works on the previous one.
+We do the same. For small N, naive is limited by the CPU: it launches dozens of tiny kernels
+slower than the GPU runs them. Its time then depends on the machine's CPU, not on the GPU, and such
+rows are marked "CPU-bound": do not read their speedup as the kernel's.
+
 Like in the authors' benchmark, only the attention itself is timed (attend), on inputs already in
 its own layout (prepare). FlashAttention.forward also converts, so it takes a little longer.
 """
@@ -17,6 +23,7 @@ its own layout (prepare). FlashAttention.forward also converts, so it takes a li
 import argparse
 import csv
 import datetime
+import gc
 import os
 import statistics
 import subprocess
@@ -128,16 +135,35 @@ def synchronize():
         torch.cuda.synchronize()
 
 
-def time_calls(fn, reps):
-    """Time each of `reps` calls, in ms."""
-    times = []
-    for _ in range(reps):
+def time_block(fn, reps):
+    """Mean time of one call, in ms, over `reps` calls in a row, as the authors' timer does it."""
+    gc_was_enabled = gc.isenabled()
+    gc.disable()
+    try:
         synchronize()  # GPU idle before starting
         start = time.perf_counter()
-        fn()
+        for _ in range(reps):
+            fn()
         synchronize()  # wait until the work is done
+        return (time.perf_counter() - start) * 1000 / reps
+    finally:
+        if gc_was_enabled:
+            gc.enable()
+
+
+def time_launch(fn, reps=5):
+    """
+    Median time, in ms, that the CPU needs to launch one call, without waiting for its result.
+    The GPU is idle before each call: with a full queue, launching would wait for the GPU.
+    """
+    times = []
+    for _ in range(reps):
+        synchronize()
+        start = time.perf_counter()
+        fn()
         times.append((time.perf_counter() - start) * 1000)
-    return times
+    synchronize()
+    return statistics.median(times)
 
 
 def gpu_state(fn):
@@ -165,15 +191,22 @@ def gpu_state(fn):
 def measure(fns, rounds=5, reps=20, warmup=20):
     """
     Time several functions in turns: name -> function gives name -> measurements.
-    "times" has one list per round, "clock" and "temperature" one value per round.
+    "times", "launch", "clock" and "temperature" have one value per round.
     A function that runs out of memory gets None, and the others are still measured.
     """
     results = {}
     for name, fn in fns.items():
         try:
             # the first calls are slow (memory allocation, CUDA init)
-            time_calls(fn, warmup)
-            results[name] = {"times": [], "clock": [], "temperature": []}
+            for _ in range(warmup):
+                fn()
+            synchronize()
+            results[name] = {
+                "times": [],
+                "launch": [],
+                "clock": [],
+                "temperature": [],
+            }
         except torch.cuda.OutOfMemoryError:
             results[name] = None
     if None in results.values():
@@ -183,9 +216,9 @@ def measure(fns, rounds=5, reps=20, warmup=20):
     for i in range(rounds):
         # reverse the order every other round, so that no variant always runs first
         for name in list(fns) if i % 2 == 0 else reversed(fns):
-            # the previous variant left other data in the caches
-            time_calls(fns[name], 3)
-            results[name]["times"].append(time_calls(fns[name], reps))
+            # first, because the previous variant left other data in the caches
+            results[name]["launch"].append(time_launch(fns[name]))
+            results[name]["times"].append(time_block(fns[name], reps))
             clock, temperature = gpu_state(fns[name])
             results[name]["clock"].append(clock)
             results[name]["temperature"].append(temperature)
@@ -240,29 +273,28 @@ def forward_backward(attn, qkv, mask, grad):
 
 def summarize(results, paper):
     """
-    One dict per variant. Speedups are over naive, from the median time of each round.
+    One dict per variant. Median, mean and std are over the rounds, and so are the speedups over
+    naive. cpu_bound: launching takes most of the time, so the GPU waits for the CPU.
     """
-    medians = {
-        name: [statistics.median(times) for times in result["times"]]
-        for name, result in results.items()
-        if result is not None
-    }
     rows = []
     for name, result in results.items():
         if result is None:
             rows.append({"variant": name, "out_of_memory": True})
             continue
-        times = [t for round_times in result["times"] for t in round_times]
+        times = result["times"]
+        median, launch = statistics.median(times), statistics.median(result["launch"])
         row = {
             "variant": name,
-            "median_ms": statistics.median(times),
+            "median_ms": median,
             "mean_ms": statistics.mean(times),
             "std_ms": statistics.stdev(times),
+            "launch_ms": launch,
+            "cpu_bound": launch > 0.8 * median,
             "clock_mhz": statistics.mean(result["clock"]),
             "temperature_c": max(result["temperature"]),
         }
-        if name != "naive" and "naive" in medians:
-            speedups = [a / b for a, b in zip(medians["naive"], medians[name])]
+        if name != "naive" and results.get("naive"):
+            speedups = [a / b for a, b in zip(results["naive"]["times"], times)]
             row["speedup"] = statistics.median(speedups)
             row["speedup_min"] = min(speedups)
             row["speedup_max"] = max(speedups)
@@ -279,6 +311,9 @@ def print_row(row):
         print(line + "out of memory", flush=True)
         return
     line += f"{row['median_ms']:8.3f} ms  {row['clock_mhz']:5.0f} MHz {row['temperature_c']:3.0f} C"
+    line += f"  launch {row['launch_ms']:.3f} ms"
+    if row["cpu_bound"]:
+        line += " CPU-bound"
     if row.get("paper_ms"):
         # the paper gives the mean of 100 calls
         gap = row["mean_ms"] / row["paper_ms"] - 1
@@ -321,6 +356,8 @@ def run_speed(
                 name: adapt_inputs(attn, qkv, grad, mask)
                 for name, attn in modules.items()
             }
+            # 100 calls like the paper, fewer for long sequences, which would take minutes
+            block = {"reps": 100 if N <= 512 else 20, **timing}
             for pass_name in PASSES:
                 fns = {}
                 for name, attn in modules.items():
@@ -332,7 +369,7 @@ def run_speed(
                     )
                 paper = paper_speedups.get((setting, pass_name), {}).get(N)
                 config = {"setting": setting, "pass": pass_name, "N": N}
-                for result in summarize(measure(fns, **timing), paper):
+                for result in summarize(measure(fns, **block), paper):
                     key = (setting, pass_name, result["variant"])
                     paper_ms = paper_times.get(key, {}).get(N)
                     if paper_ms:
@@ -392,6 +429,16 @@ def current_commit():
     ).stdout.strip()
 
 
+def cpu_model():
+    """The times for small N depend on it."""
+    try:
+        lines = Path("/proc/cpuinfo").read_text().splitlines()
+    except OSError:  # not Linux
+        return "unknown"
+    names = [line.split(":", 1)[1].strip() for line in lines if "model name" in line]
+    return names[0] if names else "unknown"
+
+
 def main():
     parser = argparse.ArgumentParser(
         description="Benchmark naive attention against our kernel"
@@ -415,6 +462,7 @@ def main():
         "date": datetime.datetime.now().isoformat(timespec="seconds"),
         "commit": current_commit(),
         "gpu": gpu,
+        "cpu": cpu_model(),
         "torch": torch.__version__,
         "batch": args.batch or experiment["batch"],
         "heads": experiment["heads"],
