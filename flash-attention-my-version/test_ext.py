@@ -146,12 +146,151 @@ def test_rejects_wrong_inputs():
         flash(q, k, v, torch.ones(2, 8, device="cuda", dtype=torch.bool))
 
 
-def test_a4_features_fail_loudly():
+# --- Backward and dropout (A4) ---
+
+
+def naive_with_dropout(q, k, v, mask, factors):
+    """Naive attention, with the dropout chosen by us: factors multiplies P, elementwise."""
+    s = q @ k.transpose(-2, -1) / 8  # sqrt(64)
+    if mask is not None:
+        s = s.masked_fill(~mask[:, None, None, :], float("-inf"))
+    return (torch.softmax(s, dim=-1) * factors.to(q.dtype)) @ v
+
+
+def run_with_gradients(fn, q, k, v, grad, dtype):
+    """Output of fn, then the gradients for q, k and v, all in fp32."""
+    q, k, v = (x.detach().to(dtype).requires_grad_() for x in (q, k, v))
+    out = fn(q, k, v)
+    grads = torch.autograd.grad(out, (q, k, v), grad.to(dtype))
+    return [x.detach().float() for x in (out, *grads)]
+
+
+def check_gradients(q, k, v, mask=None, dropout_p=0.0):
+    """Same criterion as check_fp16, for the output and the three gradients."""
+    import attn_cuda
     from attn import FlashAttention
 
-    q, k, v = make_inputs(16, torch.float16)
+    grad = torch.randn_like(q)
+    torch.manual_seed(1)
+    seed = int(torch.randint(2**63 - 1, ()))  # what FlashAttention is about to draw
+    factors = attn_cuda.dropout_mask(q, dropout_p, seed)
+    torch.manual_seed(1)
+    flash = FlashAttention(dropout_p=dropout_p).train()
+
+    def naive(q, k, v):
+        return naive_with_dropout(q, k, v, mask, factors)
+
+    results = run_with_gradients(
+        lambda q, k, v: flash(q, k, v, mask), q, k, v, grad, torch.float16
+    )
+    naive_results = run_with_gradients(naive, q, k, v, grad, torch.float16)
+    refs = run_with_gradients(naive, q, k, v, grad, torch.float32)
+
+    # With one key, dq and dk are exactly 0. Naive finds 0, but the kernel uses O as rounded to
+    # fp16, so it finds that rounding error instead. From about 5 keys on, naive is worse.
+    fewest_keys = q.size(2) if mask is None else mask.sum(dim=-1).min()
+    atol = 2e-3 if fewest_keys < 5 else 1e-6
+
+    for name, x, x_naive, ref in zip(
+        ("out", "dq", "dk", "dv"), results, naive_results, refs
+    ):
+        if ref.numel() == 0:
+            continue
+        error, naive_error = (x - ref).abs(), (x_naive - ref).abs()
+        assert error.max() <= 2 * naive_error.max() + atol, name
+        assert error.mean() <= 2 * naive_error.mean() + atol, name
+
+
+@pytest.mark.parametrize("dropout_p", [0.0, 0.1])
+@pytest.mark.parametrize("mask_kind", MASKS)
+@pytest.mark.parametrize("N", SEQ_LENS)
+def test_gradient_error_at_most_twice_naive(N, mask_kind, dropout_p):
+    q, k, v = make_inputs(N, torch.float16)
+    check_gradients(q, k, v, make_mask(mask_kind, N), dropout_p)
+
+
+def test_gradients_with_first_key_tiles_entirely_masked():
+    q, k, v = make_inputs(400, torch.float16)
+    mask = (torch.arange(400, device="cuda") >= 300).expand(2, 400)
+    check_gradients(q, k, v, mask, dropout_p=0.1)
+
+
+def test_masked_keys_get_no_gradient():
+    from attn import FlashAttention
+
+    q, k, v = (x.requires_grad_() for x in make_inputs(200, torch.float16))
+    mask = make_mask("random", 200)
+    out = FlashAttention()(q, k, v, mask)
+    _, dk, dv = torch.autograd.grad(out, (q, k, v), torch.randn_like(out))
+    hidden = (~mask[:, None, :, None]).expand_as(dk)
+    assert (dk[hidden] == 0).all() and (dv[hidden] == 0).all()
+    assert (dk[~hidden] != 0).any() and (dv[~hidden] != 0).any()
+
+
+def test_gradients_of_transposed_inputs():
+    from attn import FlashAttention
+
+    q, k, v = make_inputs(100, torch.float16)
+    grad = torch.randn_like(q)
+    expected = run_with_gradients(FlashAttention(), q, k, v, grad, torch.float16)
+
+    def from_vit_layout(q, k, v):  # (B, N, H, d), as in a ViT
+        return FlashAttention()(*(x.transpose(1, 2) for x in (q, k, v))).transpose(1, 2)
+
+    transposed = (x.transpose(1, 2).contiguous() for x in (q, k, v, grad))
+    results = run_with_gradients(from_vit_layout, *transposed, torch.float16)
+    for result, x in zip(results, expected):
+        assert torch.equal(result.transpose(1, 2), x)
+
+
+def test_dropout_mask():
+    import attn  # noqa: F401
+    import attn_cuda
+
+    q = torch.empty(2, 3, 500, 64, device="cuda", dtype=torch.float16)
+    factors = attn_cuda.dropout_mask(q, 0.1, 1234)
+    dropped = factors == 0
+    # 1.5 million draws: the standard deviation of the mean is 0.00025
+    assert abs(dropped.float().mean() - 0.1) < 0.0015
+    assert abs(factors.mean() - 1) < 0.002
+    # no row, column or head is treated differently
+    assert dropped.float().mean(dim=-1).max() < 0.2
+    assert dropped.float().mean(dim=-2).max() < 0.2
+    # two heads, or two seeds, agree as often as independent draws: 0.9^2 + 0.1^2
+    other = attn_cuda.dropout_mask(q, 0.1, 1235) == 0
+    assert abs((dropped == other).float().mean() - 0.82) < 0.003
+    assert abs((dropped[0, 0] == dropped[1, 2]).float().mean() - 0.82) < 0.005
+
+
+def test_dropout_follows_manual_seed_and_training_mode():
+    from attn import FlashAttention
+
+    q, k, v = make_inputs(100, torch.float16)
+    flash = FlashAttention(dropout_p=0.1).train()
+    torch.manual_seed(0)
+    first, second = flash(q, k, v), flash(q, k, v)
+    torch.manual_seed(0)
+    assert torch.equal(flash(q, k, v), first)
+    assert not torch.equal(first, second)
+    assert torch.equal(flash.eval()(q, k, v), FlashAttention()(q, k, v))
+
+
+def test_memory_grows_linearly():
+    from attn import FlashAttention
+    from bench import peak_memory
+
+    small, large = (peak_memory(FlashAttention, N, batch=2) for N in (2048, 4096))
+    assert large < 2.2 * small  # it would be 4 times more with P in memory
+
+
+def test_unsupported_features_fail_loudly():
+    from attn import FlashAttention
+
+    q, k, v = make_inputs(16, torch.float32)
     with pytest.raises(NotImplementedError):
         FlashAttention(dropout_p=0.1).train()(q, k, v)
     with pytest.raises(NotImplementedError):
         FlashAttention()(q.requires_grad_(), k, v).sum().backward()
-    FlashAttention(dropout_p=0.1).eval()(q, k, v)  # no dropout in eval mode
+    q, k, v = make_inputs(16, torch.float16)
+    with pytest.raises(RuntimeError, match="dropout_p must be in"):
+        FlashAttention(dropout_p=1.0).train()(q, k, v)

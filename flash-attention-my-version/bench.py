@@ -107,24 +107,36 @@ def bench_figure8(
     return rows
 
 
-# Forward speedups over naive on a T4, read off Figure 8 of the paper
-PAPER_T4_FORWARD = {
-    "no mask, no dropout": {128: 2.7, 256: 2.3, 512: 2.4, 1024: 2.3, 2048: 2.5},
-    "mask only": {128: 3.5, 256: 3.4, 512: 3.6, 1024: 4.0, 2048: 4.3},
+def peak_memory(attn_cls, N, batch=12, heads=12, d=64, dtype=torch.float16):
+    """GPU memory (MB) that one forward + backward needs, on top of q, k, v and the gradient."""
+    q, k, v = (torch.randn(batch, heads, N, d, device="cuda", dtype=dtype, requires_grad=True) for _ in range(3))
+    grad = torch.randn_like(q)
+    torch.cuda.reset_peak_memory_stats()
+    before = torch.cuda.memory_allocated()
+    torch.autograd.grad(attn_cls()(q, k, v), (q, k, v), grad)
+    return (torch.cuda.max_memory_allocated() - before) / 2**20
+
+
+# Speedups over naive on a T4, read off Figure 8 of the paper: (setting, pass) -> N -> speedup
+PAPER_T4 = {
+    ("no mask, no dropout", "forward"): {128: 2.7, 256: 2.3, 512: 2.4, 1024: 2.3, 2048: 2.5},
+    ("mask only", "forward"): {128: 3.5, 256: 3.4, 512: 3.6, 1024: 4.0, 2048: 4.3},
+    ("mask + dropout", "forward"): {128: 2.9, 256: 3.6, 512: 4.0, 1024: 4.3, 2048: 4.6},
+    ("no mask, no dropout", "forward + backward"): {128: 2.7, 256: 2.2, 512: 1.8, 1024: 1.6, 2048: 1.5},
+    ("mask only", "forward + backward"): {128: 3.4, 256: 2.9, 512: 2.9, 1024: 2.9, 2048: 2.8},
+    ("mask + dropout", "forward + backward"): {128: 3.8, 256: 3.2, 512: 3.2, 1024: 3.3, 2048: 3.2},
 }
 
 
-def print_forward_speedups(naive_rows, flash_rows):
-    """Compare our forward speedups with the paper's T4 ones, using median times."""
-    naive = {
-        (r["setting"], r["N"]): r["median"] for r in naive_rows if r["pass"] == "forward"
-    }
+def print_speedups(naive_rows, flash_rows):
+    """Compare our speedups with the paper's T4 ones, using median times."""
+    naive = {(r["setting"], r["pass"], r["N"]): r["median"] for r in naive_rows}
     for r in flash_rows:
-        key = (r["setting"], r["N"])
-        if r["pass"] != "forward" or key not in naive:
+        key = (r["setting"], r["pass"], r["N"])
+        if key not in naive:
             continue
-        paper = PAPER_T4_FORWARD.get(r["setting"], {}).get(r["N"])
+        paper = PAPER_T4.get(key[:2], {}).get(r["N"])
         print(
-            f"{r['setting']:20s} N={r['N']:5d}  naive={naive[key]:.3f} ms  "
+            f"{r['setting']:20s} {r['pass']:19s} N={r['N']:5d}  naive={naive[key]:.3f} ms  "
             f"flash={r['median']:.3f} ms  speedup={naive[key] / r['median']:.2f}  paper={paper}"
         )

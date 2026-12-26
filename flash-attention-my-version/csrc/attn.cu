@@ -1,8 +1,9 @@
-// Forward attention kernels (milestone A3): softmax(Q K^T / sqrt(d)) V, for d = 64.
+// Attention kernels for d = 64: softmax(Q K^T / sqrt(d)) V and its gradients.
 //
-//   untiled_fp32_kernel   one row of S at a time, to learn the basics
-//   tiled_fp32_kernel     Algorithm 1 of the paper, with plain multiplications
-//   tiled_fp16_kernel     Algorithm 1 on the tensor cores: the one we benchmark
+//   untiled_fp32_kernel    one row of S at a time, to learn the basics
+//   tiled_fp32_kernel      Algorithm 1 of the paper, with plain multiplications
+//   tiled_fp16_kernel      Algorithm 1 on the tensor cores: the one we benchmark
+//   backward_fp16_kernel   Algorithm 4: the gradients, recomputing P tile by tile
 //
 // None of them writes S or P to GPU memory.
 //
@@ -145,6 +146,61 @@ __device__ float inverse_sum(float l, bool is_last) {
 // False for padding tokens and for positions past the end of the sequence.
 __device__ bool keep_key(const bool* mask, int j, int n) {
     return j < n && (mask == nullptr || mask[j]);
+}
+
+// ---------------------------------------------------------------------------------------------
+// Dropout
+// ---------------------------------------------------------------------------------------------
+//
+// The backward must drop exactly the same elements of P as the forward, without storing which
+// ones. An ordinary generator gives a sequence, so its result depends on the order of the calls.
+// Philox (Salmon et al., 2011) is instead a function: it scrambles a counter using a key. With
+// the seed as key and the position in P as counter, both passes get the same bits in any order.
+
+__device__ uint4 philox(uint4 counter, uint64_t seed) {
+    unsigned key0 = static_cast<unsigned>(seed);
+    unsigned key1 = static_cast<unsigned>(seed >> 32);
+#pragma unroll
+    for (int round = 0; round < 10; ++round) {
+        const uint64_t product0 = static_cast<uint64_t>(0xD2511F53u) * counter.x;
+        const uint64_t product1 = static_cast<uint64_t>(0xCD9E8D57u) * counter.z;
+        counter = make_uint4(static_cast<unsigned>(product1 >> 32) ^ counter.y ^ key0,
+                             static_cast<unsigned>(product1),
+                             static_cast<unsigned>(product0 >> 32) ^ counter.w ^ key1,
+                             static_cast<unsigned>(product0));
+        key0 += 0x9E3779B9u;
+        key1 += 0xBB67AE85u;
+    }
+    return counter;
+}
+
+// One call gives 128 bits, enough for the 8 elements of a 16x16 block of P that one thread of a
+// warp holds (see frag_element below), with 16 bits each.
+__device__ uint4 dropout_bits(uint64_t seed, int head, int query, int key, int lane) {
+    return philox(make_uint4(query / 16, key / 16, head, lane), seed);
+}
+
+// What to multiply element `slot` (0 to 7) by: 0 if it is dropped, else 1 / (1 - p).
+__device__ float dropout_factor(uint4 bits, int slot, AttnDropout dropout) {
+    const unsigned word = slot < 4 ? (slot < 2 ? bits.x : bits.y) : (slot < 6 ? bits.z : bits.w);
+    const unsigned value = (word >> (slot % 2 * 16)) & 0xffffu;
+    return value < dropout.threshold ? 0.0f : dropout.scale;
+}
+
+// Write the factors of every element of P, for the tests: they need to give the same dropout to
+// the naive version. One thread per element.
+__global__ void dropout_mask_kernel(float* factors, AttnShape shape, AttnDropout dropout) {
+    const int64_t size = static_cast<int64_t>(shape.n) * shape.n;
+    const int64_t index = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (index >= size * shape.batch * shape.heads) return;
+    const int head = static_cast<int>(index / size);
+    const int query = static_cast<int>(index % size / shape.n);
+    const int key = static_cast<int>(index % size % shape.n);
+    // Inverse of frag_element and frag_col: which thread holds this element, and in which slot
+    const int lane = query % 8 * 4 + key % 8 / 2;
+    const int slot = query % 16 / 8 * 4 + key % 16 / 8 * 2 + key % 2;
+    factors[index] =
+        dropout_factor(dropout_bits(dropout.seed, head, query, key, lane), slot, dropout);
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -328,20 +384,26 @@ __device__ float quad_reduce(float x) {
     return x;
 }
 
-// Same as load_rows, but stores the tile block by block: first the 16x16 block of rows 0-15 and
-// components 0-15, then rows 0-15 and components 16-31, and so on.
+constexpr int kWordsPerRow = kHeadDim * sizeof(half) / sizeof(uint4);  // 8 values per word
+
+// Where word i of a (rows, 64) tile goes when the tile is stored block by block: first the 16x16
+// block of rows 0-15 and components 0-15, then rows 0-15 and components 16-31, and so on.
+__device__ int block_word(int i) {
+    constexpr int kWordsPerBlock = kBlock * sizeof(half) / sizeof(uint4);
+    const int row = i / kWordsPerRow;
+    const int word = i % kWordsPerRow;
+    const int block = row / kMma * kDimGroups + word / 2;
+    return block * kWordsPerBlock + row % kMma * 2 + word % 2;
+}
+
+// Same as load_rows, but stores the tile block by block.
 __device__ void load_blocks(const half* src, half* dst, int rows, int valid_rows, int id,
                             int count) {
-    constexpr int kWordsPerRow = kHeadDim * sizeof(half) / sizeof(uint4);  // 8 values per word
-    constexpr int kWordsPerBlock = kBlock * sizeof(half) / sizeof(uint4);
     const uint4* src_words = reinterpret_cast<const uint4*>(src);
     uint4* dst_words = reinterpret_cast<uint4*>(dst);
     for (int i = id; i < rows * kWordsPerRow; i += count) {
-        const int row = i / kWordsPerRow;
-        const int word = i % kWordsPerRow;
-        const int block = row / kMma * kDimGroups + word / 2;
-        dst_words[block * kWordsPerBlock + row % kMma * 2 + word % 2] =
-            row < valid_rows ? src_words[i] : make_uint4(0, 0, 0, 0);
+        dst_words[block_word(i)] =
+            i < valid_rows * kWordsPerRow ? src_words[i] : make_uint4(0, 0, 0, 0);
     }
 }
 
@@ -352,9 +414,10 @@ constexpr size_t shared_bytes_fp16() {
     return (2 * kKeyTile * kHeadDim + kWarps * kWarpRows * kChunkKeys) * sizeof(half);
 }
 
-template <int kKeyTile, int kWarps>
+template <int kKeyTile, int kWarps, bool kDropout>
 __global__ void tiled_fp16_kernel(const half* q, const half* k, const half* v, const bool* mask,
-                                  half* out, AttnState state, AttnShape shape, int splits) {
+                                  half* out, AttnState state, AttnShape shape,
+                                  AttnDropout dropout, int splits) {
     constexpr int kRows = kWarps * kWarpRows;  // queries per tile
     constexpr int kChunks = kKeyTile / kChunkKeys;
     static_assert(kWarpRows * kChunkKeys == kMma * kHeadDim, "Q must fit in the warp's buffer");
@@ -472,6 +535,20 @@ __global__ void tiled_fp16_kernel(const half* q, const half* k, const half* v, c
                     }
                 }
 
+                uint4 bits[kRowGroups][kChunkGroups];
+                if (kDropout) {
+                    const int head = blockIdx.x / splits;
+                    const int key = j0 + chunk * kChunkKeys;
+#pragma unroll
+                    for (int group = 0; group < kRowGroups; ++group) {
+#pragma unroll
+                        for (int g = 0; g < kChunkGroups; ++g) {
+                            bits[group][g] = dropout_bits(dropout.seed, head, i0 + group * kMma,
+                                                          key + g * kMma, lane);
+                        }
+                    }
+                }
+
                 // Lines 10 and 11, using m_new directly instead of the max of the tile.
                 // This thread has 4 rows of S, and 8 of the 32 keys for each.
                 const unsigned keep_chunk = static_cast<unsigned>(keep >> (chunk * 8));
@@ -508,6 +585,16 @@ __global__ void tiled_fp16_kernel(const half* q, const half* k, const half* v, c
 #pragma unroll
                         for (int i = 0; i < 4; ++i) {
                             o_frag[group][c].x[frag_element(half_block, i)] *= correction;
+                        }
+                    }
+
+                    // Dropout comes after the softmax, so the sum above includes every key
+                    if (kDropout) {
+#pragma unroll
+                        for (int bit = 0; bit < 8; ++bit) {
+                            s_frag[group][bit / 4].x[frag_element(half_block, bit % 4)] *=
+                                dropout_factor(bits[group][bit / 4], half_block * 4 + bit % 4,
+                                               dropout);
                         }
                     }
 
@@ -581,6 +668,294 @@ __global__ void tiled_fp16_kernel(const half* q, const half* k, const half* v, c
 }
 
 // ---------------------------------------------------------------------------------------------
+// Backward: fp16 on tensor cores (Algorithm 4 of the paper)
+// ---------------------------------------------------------------------------------------------
+//
+// Given G = dLoss/dO, and writing Z for the dropout factors and * for elementwise products:
+//
+//   O  = (P * Z) V        so   dV = (P * Z)^T G    and   dP = (G V^T) * Z
+//   P  = softmax(S)       so   dS = P * (dP - D),  with  D[i] = sum over j of P[i, j] dP[i, j]
+//   S  = Q K^T / sqrt(d)  so   dQ = dS K / sqrt(d) and   dK = dS^T Q / sqrt(d)
+//
+// Two facts avoid ever needing a whole row of P:
+//   - The forward saved the final m and l of each query, so P = exp(S - m) / l is exact right
+//     away for any tile. There is no running softmax here.
+//   - D looks like a sum over all the keys, but it is also the dot product of G[i] and O[i]:
+//     swap the sums over j and over the components of V in D = sum_j P Z (G V^T).
+//
+// The loops are those of the forward: key tiles outside, query tiles inside. dK and dV belong
+// to the key tile, so they stay in registers while all the queries go past. dQ belongs to the
+// query tile, so it goes back to GPU memory (in fp32) between two key tiles.
+//
+// The warps split the KEYS here, 16 each, instead of the queries. This way each warp owns its
+// part of dK and dV, and no other warp ever adds to them. The price is that dQ needs a sum over
+// the warps, done through shared memory.
+
+constexpr int kBackwardWarps = 8;
+constexpr int kBackwardThreads = kBackwardWarps * kWarpSize;
+constexpr int kBackwardKeys = kBackwardWarps * kMma;  // keys per tile; there are 16 queries
+constexpr int kTile = kMma * kHeadDim;                // elements in 16 rows
+constexpr int kTileWords = kMma * kWordsPerRow;       // the same in fp16, in 16-byte words
+
+// Shared memory: the Q and G tiles, then for each warp its 16 rows of K (fp16) and its part of
+// dQ (fp32). 52 KB in total.
+constexpr size_t kBackwardSharedBytes =
+    2 * kTile * sizeof(half) + kBackwardWarps * kTile * (sizeof(half) + sizeof(float));
+
+// The same tensor core matrices as above, read the other way: a tile stored row by row and
+// loaded as col_major is its transpose.
+using FragTransposed = wmma::fragment<wmma::matrix_a, kMma, kMma, kMma, half, wmma::col_major>;
+
+// Everything the backward needs to know about a query: x = m, y = 1 / l, z = D. Computed once,
+// before the main kernel, with one thread per query.
+__global__ void backward_rows_kernel(const half* grad, const half* out, const float* l,
+                                     const float* m, float4* rows, int64_t num_rows) {
+    const int64_t row = static_cast<int64_t>(blockIdx.x) * blockDim.x + threadIdx.x;
+    if (row >= num_rows) return;
+    float dot = 0.0f;
+    for (int c = 0; c < kHeadDim; ++c) {
+        dot += __half2float(grad[row * kHeadDim + c]) * __half2float(out[row * kHeadDim + c]);
+    }
+    rows[row] = make_float4(m[row], 1.0f / l[row], dot, 0.0f);
+}
+
+// One thread's share of what is loaded from GPU memory for a tile of 16 queries.
+struct QueryLoad {
+    uint4 word;      // 8 values of Q (threads 0 to 127) or of G (threads 128 to 255)
+    float4 dq;       // 4 values of the partial dQ
+    float4 rows[2];  // for the two rows this thread holds in the fragments
+};
+
+template <bool kDropout>
+__global__ void backward_fp16_kernel(const half* q, const half* k, const half* v,
+                                     const half* grad, const bool* mask, const float4* rows,
+                                     float4* dq_partial, half* dq, half* dk, half* dv,
+                                     AttnShape shape, AttnDropout dropout) {
+    static_assert(kBackwardThreads == 2 * kTileWords, "one word of Q or G per thread");
+    static_assert(kBackwardThreads == kTile / 4, "one float4 of dQ per thread");
+
+    extern __shared__ uint4 shared_backward[];
+    const int t = threadIdx.x;
+    const int warp = t / kWarpSize;
+    const int lane = t % kWarpSize;
+    half* q_tile = reinterpret_cast<half*>(shared_backward);
+    half* grad_tile = q_tile + kTile;
+    half* k_tile = grad_tile + kTile + warp * kTile;  // this warp's 16 keys
+    float* dq_tiles = reinterpret_cast<float*>(grad_tile + kTile + kBackwardWarps * kTile);
+    float* dq_tile = dq_tiles + warp * kTile;  // this warp's part of dQ
+    // V, P and dS go through the memory of dq_tile, which is free until dQ is written.
+    half* buffer = reinterpret_cast<half*>(dq_tile);
+    half* p_block = buffer;
+    half* ds_block = buffer + kBlock;
+
+    const int n = shape.n;
+    const int head = blockIdx.x;  // one block per head
+    const int64_t row_start = static_cast<int64_t>(head) * n;
+    const int64_t head_start = row_start * kHeadDim;
+    q += head_start;
+    k += head_start;
+    v += head_start;
+    grad += head_start;
+    dq += head_start;
+    dk += head_start;
+    dv += head_start;
+    rows += row_start;
+    dq_partial += head_start / 4;
+    if (mask != nullptr) mask += static_cast<int64_t>(head / shape.heads) * n;
+
+    // This thread's position when a tile of 16 queries is shared between the whole block
+    const int word = t % kTileWords;
+    const int word_row = word / kWordsPerRow;
+    // For dQ, in the order of store_matrix_sync: block by block, then row by row
+    const int dq_row = t % 64 / 4;
+    const int dq_col = t / 64 * 4 + t % 4;  // in units of 4 components
+
+    // Rows past the end of the sequence are 0. With 1 / l = 0 too, their P is 0, so they add
+    // nothing to dK and dV.
+    const auto load_queries = [&](int i0, bool is_first) {
+        const float4 zero = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        QueryLoad load = {make_uint4(0, 0, 0, 0), zero, {zero, zero}};
+        const uint4* words = reinterpret_cast<const uint4*>(t < kTileWords ? q : grad);
+        if (i0 + word_row < n) load.word = words[static_cast<int64_t>(i0) * kWordsPerRow + word];
+        if (!is_first && i0 + dq_row < n) {
+            load.dq = dq_partial[static_cast<int64_t>(i0 + dq_row) * (kHeadDim / 4) + dq_col];
+        }
+#pragma unroll
+        for (int half_block = 0; half_block < 2; ++half_block) {
+            const int query = i0 + lane / 4 + half_block * 8;
+            if (query < n) load.rows[half_block] = rows[query];
+        }
+        return load;
+    };
+    uint4* const word_dst =
+        reinterpret_cast<uint4*>(t < kTileWords ? q_tile : grad_tile) + block_word(word);
+
+    for (int j0 = 0; j0 < n; j0 += kBackwardKeys) {  // Algorithm 4, line 6
+        const bool is_first = j0 == 0;
+        const bool is_last = j0 + kBackwardKeys >= n;
+        const int first_key = j0 + warp * kMma;
+        const int active_warps = min(kBackwardWarps, (n - j0 + kMma - 1) / kMma);
+        const bool is_active = warp < active_warps;  // else this warp has only padding
+
+        // Line 7: load K and V. Each warp only needs its own 16 keys.
+        FragKT k_frag[kDimGroups];
+        FragKT v_frag[kDimGroups];
+        load_blocks(k + static_cast<int64_t>(first_key) * kHeadDim, k_tile, kMma, n - first_key,
+                    lane, kWarpSize);
+        load_blocks(v + static_cast<int64_t>(first_key) * kHeadDim, buffer, kMma, n - first_key,
+                    lane, kWarpSize);
+        __syncwarp();
+        // Line 8: dK = 0, dV = 0
+        FragAcc dk_frag[kDimGroups];
+        FragAcc dv_frag[kDimGroups];
+#pragma unroll
+        for (int c = 0; c < kDimGroups; ++c) {
+            wmma::load_matrix_sync(k_frag[c], k_tile + c * kBlock, kMma);
+            wmma::load_matrix_sync(v_frag[c], buffer + c * kBlock, kMma);
+            wmma::fill_fragment(dk_frag[c], 0.0f);
+            wmma::fill_fragment(dv_frag[c], 0.0f);
+        }
+
+        bool keep[4];  // this thread sees 4 columns of S
+#pragma unroll
+        for (int i = 0; i < 4; ++i) keep[i] = keep_key(mask, first_key + frag_col(lane, i), n);
+
+        QueryLoad next = load_queries(0, is_first);
+        *word_dst = next.word;
+        __syncthreads();  // Q and G tiles ready, and V read: its buffer is free again
+
+        for (int i0 = 0; i0 < n; i0 += kMma) {  // line 9
+            // Line 10. Reading GPU memory takes hundreds of cycles, but a thread only waits when
+            // it uses the value. So start loading the next tile now, and compute meanwhile.
+            const QueryLoad current = next;
+            const bool has_next = i0 + kMma < n;
+            if (has_next) next = load_queries(i0 + kMma, is_first);
+
+            if (is_active) {
+                // Lines 11 and 17: S = Q K^T and G V^T
+                FragAcc s_frag;
+                FragAcc dp_frag;
+                wmma::fill_fragment(s_frag, 0.0f);
+                wmma::fill_fragment(dp_frag, 0.0f);
+#pragma unroll
+                for (int c = 0; c < kDimGroups; ++c) {
+                    FragQ row_frag;
+                    wmma::load_matrix_sync(row_frag, q_tile + c * kBlock, kMma);
+                    wmma::mma_sync(s_frag, row_frag, k_frag[c], s_frag);
+                    wmma::load_matrix_sync(row_frag, grad_tile + c * kBlock, kMma);
+                    wmma::mma_sync(dp_frag, row_frag, v_frag[c], dp_frag);
+                }
+
+                uint4 bits = make_uint4(0, 0, 0, 0);
+                if (kDropout) bits = dropout_bits(dropout.seed, head, i0, first_key, lane);
+
+#pragma unroll
+                for (int half_block = 0; half_block < 2; ++half_block) {
+                    const float m = current.rows[half_block].x;
+                    const float inv_l = current.rows[half_block].y;
+                    const float row_sum = current.rows[half_block].z;  // D
+                    float p_dropped[4];
+                    float ds[4];
+#pragma unroll
+                    for (int i = 0; i < 4; ++i) {
+                        // Lines 12 and 13. m is in the unit of S * kScaleBase2, see the forward.
+                        const int e = frag_element(half_block, i);
+                        const float s = keep[i] ? s_frag.x[e] * kScaleBase2 : -INFINITY;
+                        const float p = exp2f(s - m) * inv_l;
+                        // Lines 14, 15, 18 and 20
+                        const float z =
+                            kDropout ? dropout_factor(bits, half_block * 4 + i, dropout) : 1.0f;
+                        p_dropped[i] = p * z;
+                        ds[i] = p * (dp_frag.x[e] * z - row_sum);
+                    }
+                    const int row = lane / 4 + half_block * 8;
+#pragma unroll
+                    for (int i = 0; i < 4; i += 2) {
+                        const int offset = row * kMma + frag_col(lane, i);
+                        *reinterpret_cast<half2*>(p_block + offset) =
+                            __floats2half2_rn(p_dropped[i], p_dropped[i + 1]);
+                        *reinterpret_cast<half2*>(ds_block + offset) =
+                            __floats2half2_rn(ds[i], ds[i + 1]);
+                    }
+                }
+                __syncwarp();  // P and dS written
+
+                FragTransposed p_transposed;
+                FragTransposed ds_transposed;
+                FragP ds_frag;
+                wmma::load_matrix_sync(p_transposed, p_block, kMma);
+                wmma::load_matrix_sync(ds_transposed, ds_block, kMma);
+                wmma::load_matrix_sync(ds_frag, ds_block, kMma);
+                __syncwarp();  // P and dS read, dQ can overwrite them
+
+#pragma unroll
+                for (int c = 0; c < kDimGroups; ++c) {
+                    FragV col_frag;
+                    // Line 16: dV += P^T G
+                    wmma::load_matrix_sync(col_frag, grad_tile + c * kBlock, kMma);
+                    wmma::mma_sync(dv_frag[c], p_transposed, col_frag, dv_frag[c]);
+                    // Line 22: dK += dS^T Q
+                    wmma::load_matrix_sync(col_frag, q_tile + c * kBlock, kMma);
+                    wmma::mma_sync(dk_frag[c], ds_transposed, col_frag, dk_frag[c]);
+                    // Line 21: this warp's part of dS K
+                    FragAcc dq_frag;
+                    wmma::fill_fragment(dq_frag, 0.0f);
+                    wmma::load_matrix_sync(col_frag, k_tile + c * kBlock, kMma);
+                    wmma::mma_sync(dq_frag, ds_frag, col_frag, dq_frag);
+                    wmma::store_matrix_sync(dq_tile + c * kBlock, dq_frag, kMma,
+                                            wmma::mem_row_major);
+                }
+            }
+            __syncthreads();  // every part of dQ is written, Q and G are no longer in use
+
+            // Line 21: add the parts of all the warps to what the previous key tiles gave
+            float4 sum = current.dq;
+#pragma unroll
+            for (int w = 0; w < kBackwardWarps; ++w) {
+                if (w >= active_warps) break;
+                const float4 part = reinterpret_cast<const float4*>(dq_tiles + w * kTile)[t];
+                sum.x += part.x;
+                sum.y += part.y;
+                sum.z += part.z;
+                sum.w += part.w;
+            }
+            if (i0 + dq_row < n) {
+                const int64_t index = static_cast<int64_t>(i0 + dq_row) * (kHeadDim / 4) + dq_col;
+                if (is_last) {  // the final gradient, in fp16
+                    half2* dst = reinterpret_cast<half2*>(dq + index * 4);
+                    dst[0] = __floats2half2_rn(sum.x * kScale, sum.y * kScale);
+                    dst[1] = __floats2half2_rn(sum.z * kScale, sum.w * kScale);
+                } else {
+                    dq_partial[index] = sum;
+                }
+            }
+            if (has_next) *word_dst = next.word;
+            __syncthreads();  // next Q and G tiles ready, dQ parts read
+        }
+
+        // Line 24: write dK and dV
+#pragma unroll
+        for (int half_block = 0; half_block < 2; ++half_block) {
+            const int key = first_key + lane / 4 + half_block * 8;
+            if (key >= n) continue;
+#pragma unroll
+            for (int c = 0; c < kDimGroups; ++c) {
+#pragma unroll
+                for (int i = 0; i < 4; i += 2) {
+                    const int e = frag_element(half_block, i);  // e + 1 is its neighbour
+                    const int64_t index =
+                        static_cast<int64_t>(key) * kHeadDim + c * kMma + frag_col(lane, i);
+                    *reinterpret_cast<half2*>(dk + index) = __floats2half2_rn(
+                        dk_frag[c].x[e] * kScale, dk_frag[c].x[e + 1] * kScale);
+                    *reinterpret_cast<half2*>(dv + index) =
+                        __floats2half2_rn(dv_frag[c].x[e], dv_frag[c].x[e + 1]);
+                }
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Launch functions
 // ---------------------------------------------------------------------------------------------
 
@@ -629,18 +1004,23 @@ int choose_splits(int64_t heads, int64_t tiles_per_head, int blocks_per_core) {
 // such as an invalid address, only show up at the next synchronisation.
 void check_launch(const char* name) { check_cuda(cudaGetLastError(), name); }
 
-template <int kKeyTile, int kWarps>
+// CUDA wants an explicit request above 48 KB of shared memory.
+template <typename Kernel>
+void request_shared_memory(Kernel* kernel, size_t bytes) {
+    if (bytes <= 48 * 1024) return;
+    check_cuda(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                    static_cast<int>(bytes)),
+               "cudaFuncSetAttribute");
+}
+
+template <int kKeyTile, int kWarps, bool kDropout>
 void launch_fp16(const half* q, const half* k, const half* v, const bool* mask, half* out,
-                 AttnState state, AttnShape shape, cudaStream_t stream) {
+                 AttnState state, AttnShape shape, AttnDropout dropout, cudaStream_t stream) {
     constexpr int kThreads = kWarps * kWarpSize;
     constexpr int kRows = kWarps * kWarpRows;
     constexpr size_t kSharedBytes = shared_bytes_fp16<kKeyTile, kWarps>();
-    const auto kernel = tiled_fp16_kernel<kKeyTile, kWarps>;
-    if (kSharedBytes > 48 * 1024) {  // CUDA wants an explicit request above 48 KB
-        check_cuda(cudaFuncSetAttribute(kernel, cudaFuncAttributeMaxDynamicSharedMemorySize,
-                                        static_cast<int>(kSharedBytes)),
-                   "cudaFuncSetAttribute");
-    }
+    const auto kernel = tiled_fp16_kernel<kKeyTile, kWarps, kDropout>;
+    request_shared_memory(kernel, kSharedBytes);
     int blocks_per_core = 0;
     check_cuda(cudaOccupancyMaxActiveBlocksPerMultiprocessor(&blocks_per_core, kernel, kThreads,
                                                              kSharedBytes),
@@ -649,8 +1029,39 @@ void launch_fp16(const half* q, const half* k, const half* v, const bool* mask, 
     const int64_t heads = static_cast<int64_t>(shape.batch) * shape.heads;
     const int splits = choose_splits(heads, (shape.n + kRows - 1) / kRows, blocks_per_core);
     const unsigned grid = checked_grid(heads * splits);
-    kernel<<<grid, kThreads, kSharedBytes, stream>>>(q, k, v, mask, out, state, shape, splits);
+    kernel<<<grid, kThreads, kSharedBytes, stream>>>(q, k, v, mask, out, state, shape, dropout,
+                                                 splits);
     check_launch("tiled_fp16");
+}
+
+template <bool kDropout>
+void launch_fp16_key_tile(const half* q, const half* k, const half* v, const bool* mask,
+                          half* out, AttnState state, AttnShape shape, AttnDropout dropout,
+                          int key_tile, cudaStream_t stream) {
+    // Enough warps to keep a T4 core busy: 8, in two blocks if the tiles are small enough.
+    if (key_tile == 64) {  // 24 KB per block
+        launch_fp16<64, 4, kDropout>(q, k, v, mask, out, state, shape, dropout, stream);
+    } else if (key_tile == 128) {  // 48 KB
+        launch_fp16<128, 8, kDropout>(q, k, v, mask, out, state, shape, dropout, stream);
+    } else if (key_tile == 192) {  // 64 KB, all the shared memory of a T4 core
+        launch_fp16<192, 8, kDropout>(q, k, v, mask, out, state, shape, dropout, stream);
+    } else {
+        throw std::invalid_argument("key_tile must be 64, 128 or 192");
+    }
+}
+
+// One block per head, unlike the forward: two blocks sharing the queries of a head would both
+// have to add to the same dK and dV.
+template <bool kDropout>
+void launch_backward(const half* q, const half* k, const half* v, const half* grad,
+                     const bool* mask, BackwardBuffers buffers, half* dq, half* dk, half* dv,
+                     AttnShape shape, AttnDropout dropout, cudaStream_t stream) {
+    const auto kernel = backward_fp16_kernel<kDropout>;
+    request_shared_memory(kernel, kBackwardSharedBytes);
+    const unsigned grid = checked_grid(static_cast<int64_t>(shape.batch) * shape.heads);
+    kernel<<<grid, kBackwardThreads, kBackwardSharedBytes, stream>>>(
+        q, k, v, grad, mask, buffers.rows, buffers.dq, dq, dk, dv, shape, dropout);
+    check_launch("backward_fp16");
 }
 
 }  // namespace
@@ -676,16 +1087,42 @@ void launch_tiled_fp32(const float* q, const float* k, const float* v, const boo
 }
 
 void launch_tiled_fp16(const half* q, const half* k, const half* v, const bool* mask, half* out,
-                       AttnState state, AttnShape shape, int key_tile, cudaStream_t stream) {
+                       AttnState state, AttnShape shape, AttnDropout dropout, int key_tile,
+                       cudaStream_t stream) {
     if (is_empty(shape)) return;
-    // Enough warps to keep a T4 core busy: 8, in two blocks if the tiles are small enough.
-    if (key_tile == 64) {  // 24 KB per block
-        launch_fp16<64, 4>(q, k, v, mask, out, state, shape, stream);
-    } else if (key_tile == 128) {  // 48 KB
-        launch_fp16<128, 8>(q, k, v, mask, out, state, shape, stream);
-    } else if (key_tile == 192) {  // 64 KB, all the shared memory of a T4 core
-        launch_fp16<192, 8>(q, k, v, mask, out, state, shape, stream);
+    // Two versions of the kernel, so that dropout costs nothing when it is off.
+    if (dropout.threshold > 0) {
+        launch_fp16_key_tile<true>(q, k, v, mask, out, state, shape, dropout, key_tile, stream);
     } else {
-        throw std::invalid_argument("key_tile must be 64, 128 or 192");
+        launch_fp16_key_tile<false>(q, k, v, mask, out, state, shape, dropout, key_tile, stream);
     }
+}
+
+void launch_backward_fp16(const half* q, const half* k, const half* v, const half* out,
+                          const half* grad, const bool* mask, const float* l, const float* m,
+                          BackwardBuffers buffers, half* dq, half* dk, half* dv, AttnShape shape,
+                          AttnDropout dropout, cudaStream_t stream) {
+    if (is_empty(shape)) return;
+    const int64_t num_rows = static_cast<int64_t>(shape.batch) * shape.heads * shape.n;
+    const unsigned rows_grid = checked_grid((num_rows + kBackwardThreads - 1) / kBackwardThreads);
+    // Kernels queued on the same stream run in order, so the second one sees the final rows.
+    backward_rows_kernel<<<rows_grid, kBackwardThreads, 0, stream>>>(grad, out, l, m, buffers.rows,
+                                                                    num_rows);
+    check_launch("backward_rows");
+
+    if (dropout.threshold > 0) {
+        launch_backward<true>(q, k, v, grad, mask, buffers, dq, dk, dv, shape, dropout, stream);
+    } else {
+        launch_backward<false>(q, k, v, grad, mask, buffers, dq, dk, dv, shape, dropout, stream);
+    }
+}
+
+void launch_dropout_mask(float* factors, AttnShape shape, AttnDropout dropout,
+                         cudaStream_t stream) {
+    if (is_empty(shape)) return;
+    constexpr int kThreads = 256;
+    const int64_t size = static_cast<int64_t>(shape.batch) * shape.heads * shape.n * shape.n;
+    dropout_mask_kernel<<<checked_grid((size + kThreads - 1) / kThreads), kThreads, 0, stream>>>(
+        factors, shape, dropout);
+    check_launch("dropout_mask");
 }
