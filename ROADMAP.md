@@ -131,28 +131,29 @@ MLPerf is a speed competition: model, data, starting checkpoint and target accur
 - So expect about 1.06× in the short runs. That is a success, not a failure to reach 1.15×.
 
 Steps, all in `run_bert.sh` (settings are at the top of the file):
-1. **Cheap CPU machine outside China**, `nvidia` image, about 200 GB of disk: `build nvidia`, then `data`. It also packs the code and Python packages of both versions. Google Drive, which holds the files, is blocked in China, and GitHub is unreliable there. We use one text chunk in 10, about 15.7M samples; a run reads at most 4.5M. The published runs used all the text: say so in the report. This should not affect the speed, since the chunks are spread evenly.
-2. Rent the 8×A100 with the `flash` image and `--shm-size=32g`, and run `check flash`: GPUs free, NVLink working, enough shared memory. If it fails, delete the machine and take another. Then copy this repository and the folders that `data` lists at the end (roughly 20 GB, estimated).
-3. `build flash`, then `speed flash 2`. Check that the first evaluation is near 0.37, as in all 20 published logs, and compare the speed with the authors' 2453 sequences per second:
+1. Rent an **8×A100-SXM4-80GB outside China** (Google Drive, which holds the data, is blocked there), with the `flash` image, `--shm-size=32g` and 300 GB of disk. Run `check flash`: GPUs free, NVLink working, enough shared memory. If it fails, delete the machine and take another.
+2. `build flash`, then `data flash`. We use one text chunk in 10, about 15.7M samples; a run reads at most 4.5M. The published runs used all the text: say so in the report. This should not affect the speed, since the chunks are spread evenly.
+3. `speed flash 2`. Check that the first evaluation is near 0.37, as in all 20 published logs, and compare the speed with the authors' 2453 sequences per second:
    - Close to it: the machine performs like theirs, so comparing with Nvidia's published 2308 is reasonable.
    - Far from it: the machine is different. Run `build nvidia` and `speed nvidia 2` on it too (`nvidia` image), or conclude nothing about the gain.
 4. `train flash 5`. Copy `results/bert/` before deleting the machine.
 
-**Budget** on an 8×A100-40GB found at $4.279 per hour (December 2026), counting 2 minutes of start-up per run:
+**Budget** at about $9 per hour for 8×A100-SXM4-80GB on Vast.ai (December 2026, from per-GPU prices), counting 2 minutes of start-up per run:
 
 | | 5 runs | 10 runs |
 |---|---|---|
-| Setting up the container (guess) | 0.75 h | 0.75 h |
+| Building (guess) | 0.75 h | 0.75 h |
+| Preparing the data (guess) | 1.5 h | 1.5 h |
 | 2 short runs | 0.2 h | 0.2 h |
 | Full runs | 1.6 h | 3.2 h |
-| Total | 2.6 h, **$11** | 4.2 h, **$18** |
-| With 50% margin | 3.9 h, **$16** | 6.3 h, **$27** |
+| Total | 4.1 h, **$37** | 5.7 h, **$51** |
+| With 50% margin | 6.1 h, **$55** | 8.5 h, **$77** |
 
-Bandwidth, storage and the CPU machine are extra. Running both versions, 5 times each, would cost about $23, or $34 with margin.
+Bandwidth and storage are extra. Preparing the data on a cheap machine first (same commands, with `PACK=1`) and copying it would save about $13, for more handling.
 
 Watch out for:
 - **The baseline is not from our machine.** The expected gain in speed is only 6%, and another CPU, cooling or power limit can change the speed as much. Write "compared with Nvidia's published result", never "on the same machine".
-- **40 GB instead of the paper's 80 GB.** Nobody published this batch size on 40 GB. Our estimate, from the length of real sequences (about 200 tokens on average, not 512): 30 to 35 GB for `nvidia`, which stores the attention matrices, and 18 to 23 GB for `flash`. So `flash` should fit easily; `nvidia` is tight. If one does not fit, `ACCUM=2` keeps the same global batch but is slower, so it can only be compared with runs that use it too.
+- **Take 80 GB GPUs, not 40 GB.** The published results used 80 GB. The 40 GB model has the same computing power but slower memory (about 1,555 against 2,039 GB/s), so its times cannot be compared with theirs. It may also be too small for `nvidia`: our estimate, from the length of real sequences (about 200 tokens on average, not 512): 30 to 35 GB for `nvidia`, which stores the attention matrices, and 18 to 23 GB for `flash`. `ACCUM=2` halves the batch in memory, but is slower, so it can only be compared with runs that use it too.
 - Runs vary by about ±1.5 minutes and the gap is 2.7. With 5 runs against Nvidia's 10, the uncertainty on the gap is about ±0.8 minutes.
 - The authors' submission has the race condition on dQ (no `__syncthreads()` before `smem_dq.store`). It still reached 72.0% in all 10 published runs. Run it unmodified, and say so.
 - The paper gives a learning rate of 3.75e-3, but the authors' configuration uses 3.75e-4. Use the configuration.
@@ -214,9 +215,8 @@ BERT needs the backward kernel and dropout, so it is the first big result at ris
 | Backward kernel takes too long | The demo depends only on forward; train with naive or SDPA |
 | Our kernel is correct but misses the 10% target | Compare with official 1.0.9; report the gap and profile it |
 | Free GPU sessions expire | Script the build; save results and checkpoints outside the session |
-| A100 cost or access | Prepare the BERT data on a CPU machine; do the full runs only if the short ones work |
+| A100 cost or access | Do the full BERT runs only if the short ones work |
 | 2022 training code no longer builds | Use the original images; `run_bert.sh build` stops if the result does not import |
-| 56 sequences do not fit in 40 GB | `ACCUM=2` for both versions, or rent 80 GB GPUs |
 | Kaggle gives two T4s | Benchmark on one only and record its name with each result |
 
 ## To settle between you

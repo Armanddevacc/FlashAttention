@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
 # Milestone A6: BERT-large, Nvidia's MLPerf 1.1 code against the FlashAttention authors' code.
-# Both are run as published. Each needs its own image, so its own container:
+# Both are run as published. Each needs its own image, so its own container. The plan (ROADMAP.md) only
+# needs flash, on one machine: check flash, build flash, data flash, speed flash 2, train flash 5.
 #
 #     nvidia   nvcr.io/nvidia/pytorch:21.09-py3
 #     flash    nvcr.io/nvidia/pytorch:22.04-py3
 #
 #     bash run_bert.sh build nvidia        install and compile the code
-#     bash run_bert.sh data                prepare the data (nvidia image, after build; no GPU needed)
-#                                          and pack the code and Python packages of both versions,
-#                                          so that build then works without GitHub or PyPI
+#     bash run_bert.sh data nvidia         prepare the data (after build; no GPU needed). The result is
+#                                          the same with both versions: do it once
 #     bash run_bert.sh check nvidia        is this 8-GPU machine suitable? (1 minute, needs nothing)
 #     bash run_bert.sh speed nvidia [n]    n short runs (default 1): sequences per second, memory
 #     bash run_bert.sh train nvidia [n]    n full runs (default 5): minutes to 72.0% accuracy
@@ -20,6 +20,8 @@
 #     PARTS_STEP=10    use one text chunk in 10. A run reads at most 4.5M of the 157M samples, so
 #                      this is still 3 times what it needs. 1 = everything, as in MLPerf (~1 TB of disk)
 #     JOBS             parallel processes for the data (default: from the CPUs and the memory)
+#     PACK=0           1 = data also packs the code and Python packages of both versions, so that
+#                      build works without GitHub or PyPI on another machine, for example in China
 #     ACCUM=1          2 = two half batches per step, if 56 sequences do not fit in 40 GB.
 #                      Then use it for both versions.
 #     FIRST_SEED=1     seed of the first run
@@ -113,11 +115,16 @@ build() {
 }
 
 data() {
-    choose_version nvidia
-    [ -L $CODE ] || die "run 'build nvidia' first"
+    choose_version "$1"
+    [ -L $CODE ] || die "run 'build $VERSION' first"
+    # their converter imports a class that their code has renamed
+    [ $VERSION = nvidia ] || sed -i 's/BertForPretraining/BertForPreTraining/' $CODE/convert_tf_checkpoint.py
     # the pinned gdown is too old for today's Google Drive
     pip install -U gdown "protobuf<3.21"
-    pack
+    if [ "${PACK:-0}" = 1 ]; then
+        pack
+        lookup "$1" # pack changes the version
+    fi
     ((4320 % STEP == 0 && 500 % STEP == 0)) || die "PARTS_STEP must divide 4320 and 500"
     # one process holds one text chunk in memory
     local by_memory=$(($(awk '/MemAvailable/ {print $2}' /proc/meminfo) / 8000000))
@@ -151,7 +158,7 @@ data() {
     bash $CODE/input_preprocessing/prepare_data.sh --skip-download --shards $SHARDS --outputdir "$DATA"
     check_data
     # only these are needed for training
-    (cd "$DATA" && du -shc offline hdf5/training-$SHARDS/hdf5_${SHARDS}_shards_varlength hdf5/eval_varlength \
+    (cd "$DATA" && du -shc hdf5/training-$SHARDS/hdf5_${SHARDS}_shards_varlength hdf5/eval_varlength \
         phase1/{bert_config.json,vocab.txt,model.ckpt-28252.pt})
     echo "== Data ready"
 }
@@ -276,7 +283,7 @@ run() { # run <speed|train> <version> <number of runs>
 
 case ${1:-} in
     build) build "${2:-}" ;;
-    data) data ;;
+    data) data "${2:-}" ;;
     check) check "${2:-}" ;;
     speed) run speed "${2:-}" "${3:-1}" ;;
     train) run train "${2:-}" "${3:-5}" ;;
