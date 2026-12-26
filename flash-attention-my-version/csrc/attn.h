@@ -21,7 +21,7 @@ struct AttnShape {
 struct AttnState {
     float* o;  // (B, H, N, 64), the partial output
     float* l;  // (B, H, N), sum of exp(S - m) for each query
-    float* m;  // (B, H, N), max of S for each query
+    float* m;  // (B, H, N), max of S for each query; times log2(e) in the fp16 kernel
 };
 
 // q, k, v, out: contiguous (B, H, N, 64), aligned on 16 bytes (except for the untiled kernel).
@@ -35,6 +35,6 @@ void launch_untiled_fp32(const float* q, const float* k, const float* v, float* 
 void launch_tiled_fp32(const float* q, const float* k, const float* v, const bool* mask,
                        float* out, AttnState state, AttnShape shape, cudaStream_t stream);
 
-// Step 3: the same on tensor cores. key_tile is the number of keys per tile (B_c), 64 or 128.
+// Step 3: the same on tensor cores. key_tile is the number of keys per tile (B_c), 64, 128 or 192.
 void launch_tiled_fp16(const half* q, const half* k, const half* v, const bool* mask, half* out,
                        AttnState state, AttnShape shape, int key_tile, cudaStream_t stream);
