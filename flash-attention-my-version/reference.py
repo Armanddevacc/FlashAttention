@@ -20,7 +20,8 @@ class NaiveAttention(torch.nn.Module):
         d = q.size(-1)
         
         # score
-        s = q @ k.transpose(-2, -1) / math.sqrt(d)  # (..., N, N)
+        # Scale k and not s, like the authors: (N, d) elements to divide instead of (N, N)
+        s = q @ (k / math.sqrt(d)).transpose(-2, -1)  # (..., N, N)
         # use .transpose so it works for batch input (mutlihead)
         
         if key_padding_mask is not None :

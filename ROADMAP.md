@@ -78,7 +78,7 @@ That is 1.15× faster. Our goal is the same result with our kernel: beat Nvidia'
 **A1. Naive baseline on T4** (can start now)
 - Add masking and dropout to `NaiveAttention`, following `attention_ref`.
 - Benchmark the three Figure 8 settings, forward and forward + backward, at batch 12. The current notebook uses batch 8 and forward only.
-- Record time, spread and peak memory to CSV. Reuse `time_gpu` from `bench.py`.
+- Record time, spread and peak memory to CSV. Use `bench.py figure8`.
 - *Done when:* the naive half of Figure 8 is measured, and any out-of-memory case is recorded.
 
 **A2. Build pipeline**
