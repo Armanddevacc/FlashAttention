@@ -132,11 +132,11 @@ MLPerf is a speed competition: model, data, starting checkpoint and target accur
 
 Steps, all in `run_bert.sh` (settings are at the top of the file):
 1. Rent an **8×A100-SXM4-80GB outside China** (Google Drive, which holds the data, is blocked there), with the `flash` image, `--shm-size=32g` and 300 GB of disk. Run `check flash`: GPUs free, NVLink working, enough shared memory. If it fails, delete the machine and take another.
-2. `build flash`, then `data flash`. We use one text chunk in 10, about 15.7M samples; a run reads at most 4.5M. The published runs used all the text: say so in the report. This should not affect the speed, since the chunks are spread evenly.
-3. `speed flash 2`. Check that the first evaluation is near 0.37, as in all 20 published logs, and compare the speed with the authors' 2453 sequences per second:
+2. `build flash`, then `data flash`. We use one text chunk in 10, about 15.7M samples; a run reads at most 3.2M (7,100 steps). The published runs used all the text: say so in the report. This should not affect the speed, since the chunks are spread evenly.
+3. `speed flash 2`. These runs stop at 45% accuracy, after 3 to 5 evaluations. Check that the first evaluation is near 0.37, as in all 20 published logs, and compare the speed with the authors' 2453 sequences per second:
    - Close to it: the machine performs like theirs, so comparing with Nvidia's published 2308 is reasonable.
    - Far from it: the machine is different. Run `build nvidia` and `speed nvidia 2` on it too (`nvidia` image), or conclude nothing about the gain.
-4. `train flash 5`. Copy `results/bert/` before deleting the machine.
+4. `train flash 5`. `bert_results.py` then compares the runs with the published ones. Copy `results/bert/` before deleting the machine.
 
 **Budget** at about $9 per hour for 8×A100-SXM4-80GB on Vast.ai (December 2026, from per-GPU prices), counting 2 minutes of start-up per run:
 

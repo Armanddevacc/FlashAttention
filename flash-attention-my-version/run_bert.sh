@@ -17,20 +17,24 @@
 #
 # Settings (environment variables):
 #     BERT_DATA=/workspace/bert_data   where the data is
-#     PARTS_STEP=10    use one text chunk in 10. A run reads at most 4.5M of the 157M samples, so
-#                      this is still 3 times what it needs. 1 = everything, as in MLPerf (~1 TB of disk)
+#     PARTS_STEP=10    use one text chunk in 10. A run reads at most 3.2M of the 157M samples (7,100
+#                      steps), so this is still 5 times what it needs. 1 = everything, as in MLPerf
+#                      (~1 TB of disk)
 #     JOBS             parallel processes for the data (default: from the CPUs and the memory)
 #     PACK=0           1 = data also packs the code and Python packages of both versions, so that
 #                      build works without GitHub or PyPI on another machine, for example in China
 #     ACCUM=1          2 = two half batches per step, if 56 sequences do not fit in 40 GB.
 #                      Then use it for both versions.
 #     FIRST_SEED=1     seed of the first run
+#     MAX_MINUTES=45   stop a run after this long: if one GPU's process crashes, the others wait for it
+#                      forever. The longest published run took 23 minutes
 set -euo pipefail
 HERE=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
 DATA=${BERT_DATA:-/workspace/bert_data}
 STEP=${PARTS_STEP:-10}
 SHARDS=$((4320 / STEP)) # as many samples per shard as MLPerf
 ACCUM=${ACCUM:-1}
+MAX_MINUTES=${MAX_MINUTES:-45}
 LOGS=$HERE/../results/bert
 SRC=/workspace/mlperf
 CODE=/workspace/bert # the path is hardcoded in both versions
@@ -156,6 +160,11 @@ data() {
 
     echo "== $((500 / STEP)) chunks, $SHARDS shards, $JOBS processes"
     bash $CODE/input_preprocessing/prepare_data.sh --skip-download --shards $SHARDS --outputdir "$DATA"
+    # their scripts carry on after an error, for example a process killed for lack of memory
+    local chunks
+    chunks=$(find "$DATA/hdf5/training" -name 'part-*.hdf5' | wc -l)
+    [ "$chunks" -eq $((500 / STEP)) ] ||
+        die "$chunks text chunks in $DATA/hdf5/training, expected $((500 / STEP)): out of memory (lower JOBS), or left from another PARTS_STEP"
     check_data
     # only these are needed for training
     (cd "$DATA" && du -shc hdf5/training-$SHARDS/hdf5_${SHARDS}_shards_varlength hdf5/eval_varlength \
@@ -170,6 +179,23 @@ check_data() {
     [ "$n" -eq $SHARDS ] || die "$n training shards in $TRAIN, expected $SHARDS"
     [ -s "$DATA/hdf5/eval_varlength/part_eval_10k.hdf5" ] || die "no evaluation data"
     [ -s "$DATA/phase1/model.ckpt-28252.pt" ] || die "no converted checkpoint"
+    # samples are written in order, so a file whose last one is there is complete
+    python - "$TRAIN"/part_*.hdf5 "$DATA/hdf5/eval_varlength/part_eval_10k.hdf5" << 'PY' || die "damaged data: run 'data' again"
+import sys
+import h5py
+bad = 0
+for path in sys.argv[1:]:
+    try:
+        with h5py.File(path, "r") as f:
+            complete = len(f["input_ids"][-1]) > 0 and len(f["masked_lm_ids"][-1]) > 0
+    except Exception as error:
+        complete = False
+        print(error)
+    if not complete:
+        bad += 1
+        print("incomplete:", path)
+sys.exit(bad > 0)
+PY
 }
 
 check_machine() {
@@ -222,6 +248,10 @@ PY
     echo "== Suitable, if the exchange takes < 0.1 s and the GPUs have similar TFLOPS"
 }
 
+stop_training() { # processes left by a crash, a time limit or Ctrl-C would keep the GPUs busy
+    pkill -KILL -f "$CODE/run_pretraining.py" || true
+}
+
 run() { # run <speed|train> <version> <number of runs>
     local kind=$1 count=$3
     choose_version "$2"
@@ -241,7 +271,10 @@ run() { # run <speed|train> <version> <number of runs>
     source ./$CONFIG
     set -u
     export GRADIENT_STEPS=$ACCUM # BATCHSIZE is divided by it, so the global batch is still 448
-    [ "$kind" = train ] || export MAX_SAMPLES_TERMINATION=600000 # 4 evaluations
+    # Short runs stop at a low accuracy: 3 to 5 evaluations in the 20 published logs. Do not lower
+    # MAX_SAMPLES_TERMINATION instead: their loop crashes when it runs out of planned evaluations.
+    # Lowering MAX_STEPS would change the learning rate.
+    [ "$kind" = train ] || export TARGET_MLM_ACCURACY=0.45
     unset NAME GROUP # they turn on wandb
     export WANDB_MODE=disabled
 
@@ -264,7 +297,7 @@ run() { # run <speed|train> <version> <number of runs>
     echo "== $cpus CPUs, $cores cores, $DGXNSOCKET socket(s), $nodes memory node(s); launcher options: ${flags:-none}"
     sed -i "s/'bind_pyt' .*\"--nsockets/'bind_pyt' $flags\"--nsockets/" run_and_time.sh
 
-    local seed log smi failed=0
+    local seed log smi start failed=0
     for seed in $(seq "${FIRST_SEED:-1}" $((${FIRST_SEED:-1} + count - 1))); do
         log=$LOGS/${kind}_${VERSION}_accum${ACCUM}_seed$seed.log
         [ ! -e "$log" ] || die "$log exists: move it, or change FIRST_SEED"
@@ -274,13 +307,16 @@ run() { # run <speed|train> <version> <number of runs>
             --format=csv,nounits -l 5 > "${log%.log}.gpu.csv" &
         smi=$!
         # shellcheck disable=SC2064
-        trap "kill $smi 2> /dev/null || true" EXIT
-        SEED=$seed ./run_and_time.sh 2>&1 | tee "$log" || true
+        trap "kill $smi 2> /dev/null || true; stop_training" EXIT
+        start=$SECONDS
+        SEED=$seed timeout -s KILL "${MAX_MINUTES}m" ./run_and_time.sh 2>&1 | tee "$log" || true
         kill $smi 2> /dev/null || true
+        stop_training
         grep -q ':::MLLOG' "$log" || [ ! -f bert.log ] || cat bert.log >> "$log"
         # their launcher ignores crashes, so look at the log
         if ! grep -q '"run_stop"' "$log"; then
             failed=1
+            [ $((SECONDS - start)) -lt $((MAX_MINUTES * 60)) ] || echo "== Stopped after $MAX_MINUTES minutes"
             ! grep -qi 'out of memory' "$log" || echo "== Out of memory: use ACCUM=2 for both versions"
             break
         fi

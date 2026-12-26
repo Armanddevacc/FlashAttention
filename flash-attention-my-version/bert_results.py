@@ -3,7 +3,8 @@ Milestone A6: summarise the BERT-large logs written by run_bert.sh.
 
     python3 bert_results.py ../results/bert
 
-Works on the logs published by MLPerf too. Standard library only (runs in the 2021 image).
+Also compares them with the runs published by MLPerf (published_mlperf.csv in the same folder), which
+come from other machines. Works on the logs published by MLPerf too. Standard library only (runs in the 2021 image).
 
 Time to 72.0% = samples needed / samples per second. Only the second factor measures how fast the
 code is; the first depends on the seed and the learning rate. So we report both.
@@ -83,6 +84,8 @@ def read_runs(folder):
         run.update(
             file=path.name, kind=kind, version=version, accum=accum[len("accum") :]
         )
+        if kind == "speed":  # its target is not 72.0%, see run_bert.sh
+            run["reached"] = ""
         run["peak_memory_mb"] = peak_memory(path.with_suffix(".gpu.csv"))
         runs.append(run)
     return runs, unfinished
@@ -97,49 +100,82 @@ def spread(values):
     )
 
 
-def compare(runs):
-    """Lines of text: each version, then flash against nvidia. Never mixes kinds or accum."""
+def read_published(path):
+    """The runs published by MLPerf, in the same format as read_runs."""
+    with path.open(newline="") as f:
+        return [
+            {
+                **row,
+                "reached": row["reached"] == "True",
+                "minutes": float(row["minutes"]),
+                "samples": int(row["samples"]),
+                "seq_per_s": int(row["seq_per_s"]),
+                "eval_seq_per_s": int(row["eval_seq_per_s"]),
+            }
+            for row in csv.DictReader(f)
+        ]
+
+
+def summarize(kind, name, runs):
+    """(means, lines of text) for one version. The means are None if no run is usable."""
+    lines = []
+    if kind == "train":  # a run that never reaches the target has no time to 72.0%
+        missed = sum(not r["reached"] for r in runs)
+        runs = [r for r in runs if r["reached"]]
+        if missed:
+            lines.append(
+                f"  {name}: {missed} run(s) did not reach the target, left out"
+            )
+    speed = "seq_per_s" if kind == "train" else "eval_seq_per_s"
+    speeds = [r[speed] for r in runs if r[speed] != ""]
+    if not speeds:
+        return None, lines
+    means = {"speed": statistics.mean(speeds)}
+    text = f"  {name}: {len(runs)} run(s), {spread(speeds)} seq/s"
+    if kind == "train":
+        minutes = [r["minutes"] for r in runs]
+        samples = [r["samples"] / 1e6 for r in runs]
+        means["minutes"] = statistics.mean(minutes)
+        means["samples"] = statistics.mean(samples)
+        text += f", {spread(minutes)} min, {spread(samples)}M samples"
+    return means, [*lines, text]
+
+
+def ratio(kind, name, flash, other):
+    text = f"  flash / {name}: {flash['speed'] / other['speed']:.3f}x in seq/s"
+    if kind == "train":
+        text += (
+            f", {other['samples'] / flash['samples']:.3f}x from needing fewer samples"
+        )
+        text += f", {other['minutes'] / flash['minutes']:.3f}x in time to 72.0%"
+    return text
+
+
+def compare(runs, published=()):
+    """
+    Lines of text: each version, then flash against the others. Never mixes kinds or accum.
+    The published runs are full runs with accum 1, on other machines. For short runs, only their
+    speed is used.
+    """
     lines = []
     for kind, accum in sorted({(r["kind"], r["accum"]) for r in runs}):
-        group = [r for r in runs if (r["kind"], r["accum"]) == (kind, accum)]
         lines.append(f"{kind}, accum {accum}")
         means = {}
-        for version in ("nvidia", "flash"):
-            mine = [r for r in group if r["version"] == version]
-            if (
-                kind == "train"
-            ):  # a run that never reaches the target has no time to 72.0%
-                missed = sum(not r["reached"] for r in mine)
-                mine = [r for r in mine if r["reached"]]
-                if missed:
-                    lines.append(
-                        f"  {version}: {missed} run(s) did not reach the target, left out"
-                    )
-            if not mine:
-                continue
-            speed = "seq_per_s" if kind == "train" else "eval_seq_per_s"
-            speeds = [r[speed] for r in mine if r[speed] != ""]
-            if not speeds:
-                continue
-            means[version] = {"speed": statistics.mean(speeds)}
-            text = f"  {version}: {len(mine)} run(s), {spread(speeds)} seq/s"
-            if kind == "train":
-                minutes = [r["minutes"] for r in mine]
-                samples = [r["samples"] / 1e6 for r in mine]
-                means[version].update(
-                    minutes=statistics.mean(minutes), samples=statistics.mean(samples)
-                )
-                text += f", {spread(minutes)} min, {spread(samples)}M samples"
-            lines.append(text)
-        if len(means) == 2:
-            nvidia, flash = means["nvidia"], means["flash"]
-            text = f"  flash / nvidia: {flash['speed'] / nvidia['speed']:.3f}x in seq/s"
-            if kind == "train":
-                text += f", {nvidia['samples'] / flash['samples']:.3f}x from needing fewer samples"
-                text += (
-                    f", {nvidia['minutes'] / flash['minutes']:.3f}x in time to 72.0%"
-                )
-            lines.append(text)
+        for source, prefix in ((runs, ""), (published, "published ")):
+            for version in ("nvidia", "flash"):
+                mine = [
+                    r
+                    for r in source
+                    if r["version"] == version
+                    and r["accum"] == accum
+                    and (prefix or r["kind"] == kind)
+                ]
+                name = prefix + version
+                means[name], text = summarize(kind, name, mine)
+                lines += text
+        flash = means.pop("flash")
+        if flash:
+            lines += [ratio(kind, n, flash, m) for n, m in means.items() if m]
     return lines
 
 
@@ -156,7 +192,9 @@ def main():
         writer = csv.DictWriter(f, FIELDS)
         writer.writeheader()
         writer.writerows(runs)
-    print("\n".join(compare(runs)))
+    path = args.folder / "published_mlperf.csv"
+    published = read_published(path) if path.exists() else []
+    print("\n".join(compare(runs, published)))
 
 
 if __name__ == "__main__":
