@@ -49,15 +49,19 @@ def bench_figure8(
     dtype=torch.float16,
     device="cuda",
     time_fn=time_gpu,
+    settings=tuple(FIGURE8_SETTINGS),
+    passes=("forward", "forward + backward"),
 ):
     """
     Time attn_cls in the three Figure 8 settings, forward and forward + backward.
     Returns one dict per measurement, times in ms.
+    settings and passes select what to run, for a kernel that does not support everything yet.
     """
     torch.manual_seed(0)
     rows = []
 
-    for setting, (use_mask, dropout_p) in FIGURE8_SETTINGS.items():
+    for setting in settings:
+        use_mask, dropout_p = FIGURE8_SETTINGS[setting]
         attn = attn_cls(dropout_p=dropout_p).train()  # dropout is off in eval mode
 
         for N in seq_lens:
@@ -82,6 +86,8 @@ def bench_figure8(
                 ("forward", forward),
                 ("forward + backward", forward_backward),
             ):
+                if name not in passes:
+                    continue
                 mean, median, std = time_fn(fn)
                 rows.append(
                     {
@@ -99,3 +105,26 @@ def bench_figure8(
                 )
 
     return rows
+
+
+# Forward speedups over naive on a T4, read off Figure 8 of the paper
+PAPER_T4_FORWARD = {
+    "no mask, no dropout": {128: 2.7, 256: 2.3, 512: 2.4, 1024: 2.3, 2048: 2.5},
+    "mask only": {128: 3.5, 256: 3.4, 512: 3.6, 1024: 4.0, 2048: 4.3},
+}
+
+
+def print_forward_speedups(naive_rows, flash_rows):
+    """Compare our forward speedups with the paper's T4 ones, using median times."""
+    naive = {
+        (r["setting"], r["N"]): r["median"] for r in naive_rows if r["pass"] == "forward"
+    }
+    for r in flash_rows:
+        key = (r["setting"], r["N"])
+        if r["pass"] != "forward" or key not in naive:
+            continue
+        paper = PAPER_T4_FORWARD.get(r["setting"], {}).get(r["N"])
+        print(
+            f"{r['setting']:20s} N={r['N']:5d}  naive={naive[key]:.3f} ms  "
+            f"flash={r['median']:.3f} ms  speedup={naive[key] / r['median']:.2f}  paper={paper}"
+        )
