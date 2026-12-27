@@ -83,11 +83,11 @@ h3 { font-size: 8.2mm; line-height: 1.25; margin-bottom: 1.5mm }
 
   <section class="wide">
     <h2>We reproduce the paper’s speedups, on the kernel and on BERT-large</h2>
+    <h3>On one A100 40 GB: speedup over standard attention (forward + backward) and peak memory</h3>
     <div class="row"><div><div class="row">{{SPEEDUP_CHARTS}}</div>{{SPEEDUP_LEGEND}}</div>{{MEMORY_CHART}}</div>
     <div class="two">
       <div>
-        <h3>Attention kernel, A100 and T4</h3>
-        <p>Charts: forward + backward, A100 40 GB, batch 8, 12 heads, d = 64, fp16. From N = 1024 we measure 4 to 24% more than the paper. At shorter lengths, standard attention waits for the CPU, which inflates the ratio.</p>
+        <p>Speedups: batch 8, 12 heads, d = 64, fp16. From N = 1024 we measure 4 to 24% more than the paper. At shorter lengths, standard attention waits for the CPU, which inflates the ratio.</p>
         {{T4_TABLE}}
       </div>
       <div>
