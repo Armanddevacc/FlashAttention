@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Justesse de l'attention — FlashAttention</title><style>body{margin:0;background:#f6f7f9;color:#18212c;font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 18px 60px}h1{font-size:28px;margin:18px 0 4px}h2{font-size:20px;margin:34px 0 8px}
+nav{display:flex;flex-wrap:wrap;gap:6px}nav a{background:#fff;border:1px solid #dde2e8;border-radius:6px;padding:4px 11px;text-decoration:none;color:#1f5fa8}
+nav a.here{background:#18212c;color:#fff;border-color:#18212c}
+img{max-width:100%;background:#fff;border:1px solid #dde2e8;border-radius:8px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;background:#fff;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid #dde2e8;padding:6px 10px;text-align:left;vertical-align:top}th{color:#596574}
+.tag{display:inline-block;font-size:12px;font-weight:600;border:1px solid;border-radius:99px;padding:0 9px;white-space:nowrap}
+.ok{color:#0a6b1d}.doubt{color:#8a5300}.todo{color:#b3261e}.box{background:#fff;border:1px solid #dde2e8;border-left:4px solid #1f5fa8;border-radius:6px;padding:2px 16px}
+.meta{color:#596574;font-size:14px}</style></head>
+<body><main><nav><a href="index.html">Vue d'ensemble</a><a href="attention.html" class=here>1 · Justesse</a><a href="reseau.html">2 · Réseau complet</a><a href="precision.html">3 · Précision</a><a href="entrainement.html">4 · Entraînement</a><a href="a_faire.html">Problèmes et à faire</a></nav><h1>Justesse de l'attention</h1><p class="meta">Tenseurs aléatoires, Tesla T4, fp16 · « flash » = kernel des auteurs</p>
+
+<p><b>Question.</b> Les trois attentions donnent-elles le même résultat ? <span class="tag ok">fiable</span></p>
+<h2>Erreur maximale contre un calcul en fp32</h2><div class="scroll"><table><thead><tr><th>Tokens</th><th>naïve fp16</th><th>SDPA</th><th>flash</th></tr></thead><tbody><tr><td>1 024</td><td>3.5e-04</td><td>1.2e-04</td><td>1.5e-04</td></tr><tr><td>2 048</td><td>2.8e-04</td><td>7.7e-05</td><td>9.3e-05</td></tr><tr><td>4 096</td><td>2.9e-04</td><td>6.8e-05</td><td>7.5e-05</td></tr><tr><td>8 192</td><td>1.7e-04</td><td>4.0e-05</td><td>4.7e-05</td></tr><tr><td>12 800</td><td>1.3e-04</td><td>4.0e-05</td><td>4.4e-05</td></tr></tbody></table></div><p>Critère : au plus 2 fois l'erreur de la naïve. Respecté partout.</p>
+</main></body></html>

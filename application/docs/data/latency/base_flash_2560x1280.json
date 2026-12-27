@@ -1,0 +1,38 @@
+{
+  "phase": "latency",
+  "model": "base",
+  "attention": "flash",
+  "resolution": [
+    1280,
+    2560
+  ],
+  "tokens": 12800,
+  "sequence_lengths": [
+    12805,
+    13005
+  ],
+  "dtype": "float16",
+  "status": "ok",
+  "latency_ms": {
+    "mean": 1273.425238169989,
+    "median": 1278.9423479998732,
+    "std": 10.44325130271854
+  },
+  "peak_memory_mib": 1417.9384765625,
+  "attention_share": 0.8931651893545571,
+  "environment": {
+    "python": "3.13.16",
+    "torch": "2.11.0+cu130",
+    "cuda": "13.0",
+    "gpu": "Tesla T4",
+    "compute_capability": [
+      7,
+      5
+    ],
+    "timm": "1.0.15",
+    "lightning": "2.5.1.post0",
+    "repo_commit": "d66f8e15ac094502b2f90503da6a50ae872d2a87",
+    "eomt_commit": "aa017c34afbe023de9462b17ae6067b52fef9867",
+    "seed": 0
+  }
+}

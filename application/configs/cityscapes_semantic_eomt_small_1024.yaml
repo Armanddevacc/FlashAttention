@@ -1,0 +1,46 @@
+# Fine-tuning of EoMT-small on Cityscapes semantic segmentation, from the COCO panoptic checkpoint.
+# Everything not set here keeps the default of the EoMT repository (learning rate 1e-4, layer-wise
+# decay 0.8, warm-up [500, 1000], poly schedule, gradient clipping 0.01, 16-mixed precision).
+#
+# What differs from the official Cityscapes recipe (configs/dinov2/cityscapes/semantic/eomt_large_1024.yaml):
+#   masked attention off   the flash module takes no attention mask here; the COCO checkpoints are already annealed,
+#                          so they run without masks (EoMT paper, table 7). Hence no annealing either.
+#   batch 1, accumulate 16 same effective batch of 16 as the recipe, but fits a 16 GB T4.
+#   CSV logger             no Weights & Biases account on Kaggle.
+#   num_q 200, 3 blocks    those of the COCO checkpoint, which has to load.
+seed_everything: 0
+trainer:
+  max_epochs: 30
+  accumulate_grad_batches: 16
+  check_val_every_n_epoch: 5
+  log_every_n_steps: 10
+  logger:
+    class_path: lightning.pytorch.loggers.CSVLogger
+    init_args:
+      save_dir: runs
+  callbacks:
+    - class_path: lightning.pytorch.callbacks.ModelCheckpoint
+      init_args:
+        save_last: true
+        save_on_train_epoch_end: true  # else last.ckpt is written only after a validation, every 5 epochs
+        enable_version_counter: false  # --resume overwrites last.ckpt instead of writing last-v1.ckpt
+model:
+  class_path: training.mask_classification_semantic.MaskClassificationSemantic
+  init_args:
+    attn_mask_annealing_enabled: false
+    network:
+      class_path: models.eomt.EoMT
+      init_args:
+        num_q: 200
+        num_blocks: 3
+        masked_attn_enabled: false
+        encoder:
+          class_path: models.vit.ViT
+          init_args:
+            backbone_name: vit_small_patch14_reg4_dinov2
+data:
+  class_path: datasets.cityscapes_semantic.CityscapesSemantic
+  init_args:
+    batch_size: 1
+    num_workers: 3
+    img_size: [1024, 1024]

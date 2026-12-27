@@ -1,0 +1,32 @@
+{
+  "phase": "temporal",
+  "kind": "systems benchmark: random weights, T frames as one sequence",
+  "model": "small",
+  "attention": "sdpa-efficient",
+  "frames": 1,
+  "frame_size": 640,
+  "tokens": 1600,
+  "dtype": "float16",
+  "status": "ok",
+  "latency_ms": {
+    "mean": 10.18753469998046,
+    "median": 10.430810999878304,
+    "std": 0.7928364474677628
+  },
+  "peak_memory_mib": 63.955078125,
+  "environment": {
+    "python": "3.13.16",
+    "torch": "2.11.0+cu130",
+    "cuda": "13.0",
+    "gpu": "Tesla T4",
+    "compute_capability": [
+      7,
+      5
+    ],
+    "timm": "1.0.15",
+    "lightning": "2.5.1.post0",
+    "repo_commit": "d66f8e15ac094502b2f90503da6a50ae872d2a87",
+    "eomt_commit": "aa017c34afbe023de9462b17ae6067b52fef9867",
+    "seed": 0
+  }
+}

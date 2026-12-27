@@ -1,0 +1,10 @@
+{
+  "id": "titouanbrunel/flashattention-check-naive-size",
+  "title": "flashattention check naive size",
+  "code_file": "check_naive_size.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": true,
+  "enable_internet": false
+}
