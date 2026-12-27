@@ -158,6 +158,20 @@ Watch out for:
 - The authors' submission has the race condition on dQ (no `__syncthreads()` before `smem_dq.store`). It still reached 72.0% in all 10 published runs. Run it unmodified, and say so.
 - The paper gives a learning rate of 3.75e-3, but the authors' configuration uses 3.75e-4. Use the configuration.
 
+**Results (27 December 2026, 8×A100-SXM4-80GB on Vast.ai).** Mean ± standard deviation of the full runs; all of them reached 72.0%:
+
+| | Runs | Sequences per second | Samples needed | Minutes |
+|---|---|---|---|---|
+| `flash`, all the text (`results/bert/`) | 5 | 2479 ± 56 | 2.73 ± 0.25M | 18.4 ± 1.7 |
+| `flash`, one text chunk in 10 (`results/bert_tenth_of_text/`) | 3 | 2470 ± 19 | 2.95 ± 0.09M | 19.9 ± 0.5 |
+| `flash`, published by the authors | 10 | 2453 ± 38 | 2.55 ± 0.19M | 17.3 ± 1.3 |
+| `nvidia`, published | 10 | 2308 ± 41 | 2.78 ± 0.29M | 20.0 ± 1.8 |
+
+- Compared with Nvidia's published result, the speed is 1.07× (the authors: 1.06×) and the time to 72.0% is 1.09× faster (the authors: 1.155×).
+- The speed is well established. The gain in time is not: with 5 runs that vary this much, chance is not excluded, and our mean is also compatible with the authors'.
+- The 5 runs used the same training files as the published ones: all 4320 match the MD5 sums that come with the authors' code. The first runs used 432 files, from one text chunk in 10. They needed more samples, but the difference is not proven either.
+- A 4th run on a tenth of the text stopped at 900k samples, for an unknown reason. It is not counted.
+
 - *Done when:* `flash` reaches 72.0%, and its mean, spread, speed and samples are next to both published results.
 - *Fallback:* the short runs of step 3 only. They show the speedup but not the time to reach 72.0%, so say so.
 

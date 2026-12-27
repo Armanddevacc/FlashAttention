@@ -1,0 +1,6 @@
+file,kind,version,accum,reached,minutes,samples,seq_per_s,eval_seq_per_s,accuracy,peak_memory_mb
+train_flash_accum1_seed1.log,train,flash,1,True,16.65,2550016,2553,2579,0.7201,33061
+train_flash_accum1_seed2.log,train,flash,1,True,16.34,2400384,2449,2460,0.7201,33061
+train_flash_accum1_seed3.log,train,flash,1,True,19.3,2850176,2461,2475,0.7201,33061
+train_flash_accum1_seed4.log,train,flash,1,True,19.86,3000256,2518,2524,0.7203,33061
+train_flash_accum1_seed5.log,train,flash,1,True,19.69,2850176,2412,2405,0.7204,33061
