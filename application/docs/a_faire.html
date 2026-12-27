@@ -1,0 +1,17 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Problèmes ouverts et à faire — FlashAttention</title><style>body{margin:0;background:#f6f7f9;color:#18212c;font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 18px 60px}h1{font-size:28px;margin:18px 0 4px}h2{font-size:20px;margin:34px 0 8px}
+nav{display:flex;flex-wrap:wrap;gap:6px}nav a{background:#fff;border:1px solid #dde2e8;border-radius:6px;padding:4px 11px;text-decoration:none;color:#1f5fa8}
+nav a.here{background:#18212c;color:#fff;border-color:#18212c}
+img{max-width:100%;background:#fff;border:1px solid #dde2e8;border-radius:8px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;background:#fff;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid #dde2e8;padding:6px 10px;text-align:left;vertical-align:top}th{color:#596574}
+.tag{display:inline-block;font-size:12px;font-weight:600;border:1px solid;border-radius:99px;padding:0 9px;white-space:nowrap}
+.ok{color:#0a6b1d}.doubt{color:#8a5300}.todo{color:#b3261e}.box{background:#fff;border:1px solid #dde2e8;border-left:4px solid #1f5fa8;border-radius:6px;padding:2px 16px}
+.meta{color:#596574;font-size:14px}</style></head>
+<body><main><nav><a href="index.html">Vue d'ensemble</a><a href="attention.html">1 · Justesse</a><a href="reseau.html">2 · Réseau complet</a><a href="precision.html">3 · Précision</a><a href="entrainement.html">4 · Entraînement</a><a href="a_faire.html" class=here>Problèmes et à faire</a></nav><h1>Problèmes ouverts et à faire</h1><p class="meta">État au 27 décembre 2026</p>
+
+<h2>Problèmes ouverts</h2><ul><li><b>Le kernel « flash » n'est pas de nous.</b> Tout ce qui est « flash » est le code des auteurs de FlashAttention.</li><li><b>Aucun modèle entraîné.</b> L'entraînement avec SDPA a été arrêté : l'attention à utiliser n'avait pas été choisie ensemble.</li><li><b>Backward des auteurs non sûr.</b> Concurrence d'écriture sur dQ dans la version de juin 2022 : ne pas entraîner avec sans le correctif.</li><li><b>Hypothèse pas démontrée.</b> Sous 33 ms, ni la naïve ni flash ne tiennent à aucune résolution testée.</li><li><b>Écart avec le sujet.</b> Segmentation sur Cityscapes au lieu de la détection de panneaux (TT100K ou GTSDB).</li></ul>
+<h2>À faire, dans l'ordre</h2><ol><li>Décider : Cityscapes ou jeu de panneaux, budget 33 ou 100 ms, attention d'entraînement <i>(à deux)</i>.</li><li>Entraîner EoMT-S, environ 10 époques <i>(après les décisions)</i>.</li><li>Démo « ce que voit la voiture, en temps réel » : vidéo de conduite, naïve, flash et SDPA côte à côte, chaque écran mis à jour au rythme réel de son modèle, alertes et mètres parcourus ; grand modèle déjà entraîné <i>(à coder ; il faut une vidéo .mp4 d'environ 30 s)</i>.</li></ol>
+</main></body></html>

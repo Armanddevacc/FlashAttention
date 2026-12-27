@@ -1,0 +1,6 @@
+{
+  "sec_per_step": 5.078015182909092,
+  "steps_counted": 55,
+  "accumulate_grad_batches": 16,
+  "peak_memory_mib": 1793.15185546875
+}

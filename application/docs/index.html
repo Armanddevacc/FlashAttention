@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>FlashAttention sur caméra embarquée — FlashAttention</title><style>body{margin:0;background:#f6f7f9;color:#18212c;font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 18px 60px}h1{font-size:28px;margin:18px 0 4px}h2{font-size:20px;margin:34px 0 8px}
+nav{display:flex;flex-wrap:wrap;gap:6px}nav a{background:#fff;border:1px solid #dde2e8;border-radius:6px;padding:4px 11px;text-decoration:none;color:#1f5fa8}
+nav a.here{background:#18212c;color:#fff;border-color:#18212c}
+img{max-width:100%;background:#fff;border:1px solid #dde2e8;border-radius:8px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;background:#fff;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid #dde2e8;padding:6px 10px;text-align:left;vertical-align:top}th{color:#596574}
+.tag{display:inline-block;font-size:12px;font-weight:600;border:1px solid;border-radius:99px;padding:0 9px;white-space:nowrap}
+.ok{color:#0a6b1d}.doubt{color:#8a5300}.todo{color:#b3261e}.box{background:#fff;border:1px solid #dde2e8;border-left:4px solid #1f5fa8;border-radius:6px;padding:2px 16px}
+.meta{color:#596574;font-size:14px}</style></head>
+<body><main><nav><a href="index.html" class=here>Vue d'ensemble</a><a href="attention.html">1 · Justesse</a><a href="reseau.html">2 · Réseau complet</a><a href="precision.html">3 · Précision</a><a href="entrainement.html">4 · Entraînement</a><a href="a_faire.html">Problèmes et à faire</a></nav><h1>FlashAttention sur caméra embarquée</h1><p class="meta">État au 27 décembre 2026</p>
+
+<h2>Ce qu'on veut faire</h2>
+<div class="box"><p>Appliquer FlashAttention (Dao et al., 2022) à des images prises depuis une voiture.
+<b>Hypothèse :</b> à budget de temps par image fixé, l'attention fusionnée permet une résolution plus haute que l'attention
+naïve, donc une meilleure détection des petits objets (panneaux, feux).</p></div>
+<h2>Ce qu'il faut savoir avant de lire</h2>
+<p><b>Partout, « flash » désigne le kernel des auteurs du papier</b> (4 juin 2022), et non un kernel écrit par nous.</p>
+<h2>Ce qu'on a fait</h2>
+<ul>
+<li>Branché trois attentions (naïve, SDPA, flash) dans le segmenteur EoMT.</li>
+<li>Mesuré sur Tesla T4 : temps, mémoire et part de l'attention (tailles S, B, L, quatre résolutions), longues séquences, justesse contre fp32.</li>
+<li>Mesuré la précision (IoU) selon la résolution, avec un EoMT-L déjà entraîné sur Cityscapes.</li>
+<li>Mesuré le coût d'un pas d'entraînement d'EoMT-S.</li>
+<li>Vérifié pourquoi la naïve est plus lente à certaines longueurs.</li>
+</ul>
+<h2>Ce qui n'est pas de nous</h2>
+<ul>
+<li>Le kernel CUDA « flash » : les auteurs de FlashAttention.</li>
+<li>L'attention naïve et l'enveloppe Python du kernel : le dossier <code>flash-attention-my-version/</code> du dépôt.</li>
+<li>Le modèle EoMT et ses poids Cityscapes : <code>tue-mps/eomt</code>.</li>
+</ul>
+<h2>Où on en est</h2><div class="scroll"><table><thead><tr><th>Ce qui est demandé</th><th>Ce qu'on a</th><th>État</th></tr></thead><tbody><tr><td>Sorties identiques à l'erreur fp16 près</td><td>erreur au plus 0,43 fois celle de la naïve : <a href="attention.html">justesse</a></td><td><span class="tag ok">fiable</span></td></tr><tr><td>Mémoire dans un vrai réseau</td><td><a href="reseau.html">réseau complet</a></td><td><span class="tag ok">fiable</span></td></tr><tr><td>Temps par image, flash contre naïve</td><td><a href="reseau.html">réseau complet</a></td><td><span class="tag ok">fiable</span></td></tr><tr><td>Résolution maximale sous 33 ms</td><td>ni la naïve ni flash ne tiennent à aucune résolution testée</td><td><span class="tag doubt">à confirmer</span></td></tr><tr><td>Gain sur les petits objets</td><td>IoU selon la résolution : <a href="precision.html">précision</a></td><td><span class="tag ok">fiable</span></td></tr><tr><td>Détection de panneaux (TT100K ou GTSDB)</td><td>remplacée par de la segmentation sur Cityscapes</td><td><span class="tag todo">pas fait</span></td></tr><tr><td>Entraînement d'un petit modèle</td><td><a href="entrainement.html">coût mesuré</a>, modèle pas entraîné</td><td><span class="tag todo">pas fait</span></td></tr><tr><td>Démonstration sur vidéo</td><td>pas commencée</td><td><span class="tag todo">pas fait</span></td></tr></tbody></table></div>
+<h2>Ce qu'on peut affirmer aujourd'hui</h2>
+<ul>
+<li>FlashAttention donne le même résultat que l'attention naïve, avec beaucoup moins de mémoire.</li>
+<li>Agrandir l'image aide à voir les petits objets jusqu'à 1536×768, pas au-delà.</li>
+<li>Sur T4, SDPA (l'attention fusionnée de PyTorch) est plus rapide que le kernel des auteurs dans le réseau.</li>
+<li>L'hypothèse du projet n'est <b>pas encore démontrée</b> : aucun gain de résolution sous 33 ms.</li>
+</ul>
+<h2>Ensuite</h2>
+<p>Voir <a href="a_faire.html">les problèmes ouverts et la liste des tâches</a>.</p>
+</main></body></html>
