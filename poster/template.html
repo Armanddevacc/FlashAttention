@@ -1,0 +1,116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>FlashAttention: reproduction and application</title>
+<style>
+@page { size: 594mm 841mm; margin: 0 }
+* { box-sizing: border-box; margin: 0; padding: 0 }
+html, body { width: 594mm; height: 841mm }
+body { font: 8.2mm/1.3 "Helvetica Neue", Helvetica, Arial, sans-serif; color: #191919; background: #fff;
+  -webkit-print-color-adjust: exact; print-color-adjust: exact; display: flex; flex-direction: column }
+svg { display: block; font-family: inherit }
+header { background: #0e2f5e; color: #fff; padding: 17mm 24mm 13mm }
+h1 { font-size: 26mm; line-height: 1.04; font-weight: 700; letter-spacing: -.5mm }
+header p { font-size: 10.6mm; line-height: 1.25; margin-top: 4.5mm }
+header .who { font-size: 8.6mm; margin-top: 4mm; color: #cce3fd }
+main { flex: 1; align-content: space-between; padding: 10mm 24mm 0; display: grid; grid-template-columns: 266mm 266mm; column-gap: 14mm; row-gap: 7mm }
+.wide { grid-column: 1 / -1 }
+h2 { font-size: 12.6mm; line-height: 1.12; font-weight: 700; color: #0e2f5e; margin-bottom: 3.5mm; letter-spacing: -.1mm }
+p + p, svg + p, table + p, .row + p { margin-top: 3mm }
+.stats { display: grid; grid-template-columns: repeat(4, 1fr); column-gap: 10mm }
+.stats b { display: block; font-size: 23mm; line-height: 1.05; color: #0e2f5e; letter-spacing: -.4mm }
+.stats span { display: block; font-size: 7.4mm; line-height: 1.25; margin-top: 1.5mm }
+.row { display: flex; justify-content: space-between }
+section > svg, section > .row { margin: 3mm 0 }
+.legend { font-size: 6.8mm; display: flex; gap: 9mm; color: #5c5c5c }
+.legend i { display: inline-block; width: 5mm; height: 5mm; border-radius: 1mm; margin-right: 2.4mm; vertical-align: -.5mm }
+table { border-collapse: collapse; width: 100%; font-size: 7.2mm; font-variant-numeric: tabular-nums }
+th, td { text-align: left; padding: 1.5mm 3mm 1.5mm 0; border-bottom: .3mm solid #dcdcdc; font-weight: 400; white-space: nowrap }
+tr:first-child th { color: #5c5c5c }
+td span { color: #5c5c5c; margin-left: 2mm }
+.algo { border-top: .7mm solid #191919; border-bottom: .7mm solid #191919; margin: 4mm 0; font: 7.8mm/9.6mm "STIX Two Text", "Times New Roman", serif; white-space: nowrap }
+.algo .title { border-bottom: .3mm solid #191919; padding: .8mm 0; margin-bottom: 1mm }
+.algo .line { display: flex; align-items: center }
+.algo .step { width: 15mm; flex: none; display: flex; gap: 1mm }
+.algo .step b { width: 6mm; height: 6mm; border-radius: 50%; background: #257de0; color: #fff; font: 700 4.4mm/6mm "Helvetica Neue", Arial, sans-serif; text-align: center }
+.algo .in1 { padding-left: 7mm }
+.algo .in2 { padding-left: 14mm }
+.algo .gap { display: inline-block; width: 5mm }
+.algo .note { margin-left: auto; color: #1b64be }
+.algo .note::before { content: "▷ "; font-size: 5.4mm }
+.algo sub, .algo sup { font-size: 5.4mm; line-height: 0 }
+.algo small { font-size: 4.2mm; vertical-align: -.8mm }
+.two { display: grid; grid-template-columns: 266mm 266mm; column-gap: 14mm; margin-top: 4mm }
+.two table { margin-top: 2.5mm }
+h3 { font-size: 8.2mm; line-height: 1.25; margin-bottom: 1.5mm }
+.end { background: #eaf2fc; margin: 0 -24mm; padding: 9mm 24mm 10mm }
+.three { display: grid; grid-template-columns: repeat(3, 1fr); column-gap: 13mm; font-size: 7.8mm }
+.three h2 { font-size: 10.4mm }
+.refs { font-size: 5.6mm; line-height: 1.35; color: #444; margin-top: 6mm }
+</style>
+</head>
+<body>
+<header>
+  <h1>FlashAttention, reproduced and put to work</h1>
+  <p>We re-measured the 2022 paper on two GPUs, on BERT-large and in a road-scene segmenter.</p>
+  <p class="who">Armand Coiffe and Titouan Brunel · Deep Learning course project · Paper: Dao, Fu, Ermon, Rudra, Ré (2022)</p>
+</header>
+<main>
+
+  <section>
+    <h2>The paper: memory is the bottleneck</h2>
+    <p>On modern GPU compute speed has out-paced memory speed and most operations in Transformers are bottlenecked by memory accesses.
+      Standard attention writes two N × N matrices back to GPU HBM, which is over 10 times slower than GPU SRAM (on-chip memory). Knowing that we design an IO-aware algorithm that does <b>more</b> arithmetic operations but <b>less</b> memory operations.</p>
+    {{STANDARD_DIAGRAM}}
+    <p>On GPT-2 medium, the paper’s FlashAttention does <b>more</b> arithmetic (75 against 67 GFLOPs) but moves 9 times less data (4.4 against 40.3 GB), and runs in 7.3 ms instead of 41.7.</p>
+  </section>
+  <section>
+    <h2>Its idea: tiling and recompute</h2>
+    <p>Each tile fits on chip. A running maximum m and sum ℓ per row make the softmax exact, not approximate.</p>
+    {{FLASH_DIAGRAM}}
+    <div class="algo">
+      <div class="line"><span class="step"></span><span class="in0"><strong>for</strong> each tile <i>j</i> of <i>K</i>, <i>V</i> <strong>do</strong></span><span class="note">load <i>K</i><sub>j</sub>, <i>V</i><sub>j</sub></span></div>
+      <div class="line"><span class="step"></span><span class="in1"><strong>for</strong> each tile <i>i</i> of <i>Q</i> <strong>do</strong></span><span class="note">load <i>Q</i><sub>i</sub>, <i>O</i><sub>i</sub>, <i>m</i><sub>i</sub>, <i>ℓ</i><sub>i</sub></span></div>
+      <div class="line"><span class="step"></span><span class="in2"><i>S</i> = <i>Q</i><sub>i</sub> <i>K</i><sub>j</sub><sup>⊤</sup></span></div>
+      <div class="line"><span class="step"></span><span class="in2"><i>m̃</i> = rowmax(<i>S</i>),<span class="gap"></span><i>P̃</i> = exp(<i>S</i> − <i>m̃</i>),<span class="gap"></span><i>ℓ̃</i> = rowsum(<i>P̃</i>)</span></div>
+      <div class="line"><span class="step"></span><span class="in2"><i>m</i>′ = max(<i>m</i><sub>i</sub>, <i>m̃</i>),<span class="gap"></span><i>ℓ</i>′ = <i>e</i><sup><i>m</i><small>i</small> − <i>m</i>′</sup> <i>ℓ</i><sub>i</sub> + <i>e</i><sup><i>m̃</i> − <i>m</i>′</sup> <i>ℓ̃</i></span></div>
+      <div class="line"><span class="step"></span><span class="in2"><i>O</i><sub>i</sub> ← ( <i>e</i><sup><i>m</i><small>i</small> − <i>m</i>′</sup> <i>ℓ</i><sub>i</sub> <i>O</i><sub>i</sub> + <i>e</i><sup><i>m̃</i> − <i>m</i>′</sup> <i>P̃</i> <i>V</i><sub>j</sub> ) / <i>ℓ</i>′</span></div>
+      <div class="line"><span class="step"></span><span class="in2"><i>m</i><sub>i</sub> ← <i>m</i>′,<span class="gap"></span><i>ℓ</i><sub>i</sub> ← <i>ℓ</i>′</span><span class="note">write <i>O</i><sub>i</sub>, <i>m</i><sub>i</sub>, <i>ℓ</i><sub>i</sub></span></div>
+    </div>
+    <p>Memory traffic falls from Θ(Nd + N²) to Θ(N²d²/M), where M is the SM size.</p>
+  </section>
+
+  <section class="wide">
+    <h2>We reproduce the paper’s speedups, on the kernel and on BERT-large</h2>
+    <div class="row"><div><div class="row">{{SPEEDUP_CHARTS}}</div>{{SPEEDUP_LEGEND}}</div>{{MEMORY_CHART}}</div>
+    <div class="two">
+      <div>
+        <h3>Attention kernel, A100 and T4</h3>
+        <p>Charts: forward + backward, A100 40 GB, batch 8, 12 heads, d = 64, fp16. From N = 1024 we measure 4 to 24% more than the paper. At shorter lengths, standard attention waits for the CPU, which inflates the ratio.</p>
+        {{T4_TABLE}}
+      </div>
+      <div>
+        <h3>BERT-large to 72.0% accuracy, 8 A100 80 GB</h3>
+        {{BERT_TABLE}}
+        <p>Ours: 5 runs of the authors’ MLPerf code. Nvidia, authors: 10 published runs each. The speed gain matches theirs (1.06×). Our gain in minutes could still be chance.</p>
+      </div>
+    </div>
+  </section>
+
+  <!-- left blank on purpose: space for Titouan's future work (266 mm wide) -->
+  <section></section>
+  <section>
+    <h2>Road scenes: Flash helps, SDPA wins</h2>
+    <div class="row">{{LATENCY_CHART}}{{IOU_CHART}}</div>
+    {{LATENCY_LEGEND}}
+    <p style="margin-top:3mm">We plugged three attentions into EoMT, a ViT segmenter (sizes S, B, L), on a Tesla T4 with Cityscapes. Standard and Flash agree within 0.01 point of mIoU (50 images).</p>
+    <p>Larger images help thin objects up to 1536×768, then hurt. Within 100 ms, EoMT-S reaches that size only with SDPA (61 ms, against 142 for Flash and 176 for standard).</p>
+  </section>
+
+  <div class="end wide">
+    <p class="refs">Dao et al., FlashAttention, arXiv:2205.14135 · Kerssies et al., Your ViT is Secretly an Image Segmentation Model (EoMT), CVPR 2025 · Cordts et al., Cityscapes, CVPR 2016 · MLPerf Training v1.1 and v2.0 logs, MLCommons · SDPA: PyTorch’s scaled_dot_product_attention, memory-efficient backend · Code and data: github.com/Armanddevacc/FlashAttention</p>
+  </div>
+</main>
+</body>
+</html>
