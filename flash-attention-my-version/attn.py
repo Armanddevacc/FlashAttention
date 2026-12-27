@@ -2,8 +2,8 @@
 Python side of the CUDA extension. Build it first: python setup.py build_ext --inplace
 
 The kernel is the authors', from 4 June 2022 (commit bd60750e). csrc/ and flash_attn_interface.py
-are their files, unmodified (Apache 2.0). Their backward has a race condition on dQ, fixed later
-in ea38d3d2: time it, but do not train with it before applying that fix.
+are their files (Apache 2.0), with one change: their fix of 25 June (ea38d3d2) for a race condition
+on dQ in the backward. The results recorded up to 27 December 2026 were measured without it.
 """
 
 import torch  # must come before flash_attn_cuda, which needs PyTorch's libraries loaded
