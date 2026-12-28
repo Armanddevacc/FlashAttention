@@ -16,19 +16,19 @@ import drafts as d  # noqa: E402
 SIZES = (("small", "S"), ("base", "B"), ("large", "L"))
 
 
-def network_bars(title, field, unit_max, w=172, h=72):
+def network_bars(title, field, unit_max, w=172, h=66):
     """Grouped bars, standard against FlashAttention, EoMT-S/B/L at 2048×1024."""
     left, pw = 11, w - 11 - 22
     out = [b.text(0, 6, title, 6.6, weight=700)]
     top = 13
     for size, name in SIZES:
-        out.append(b.text(0, top + 9.5, name, 8, weight=700))
+        out.append(b.text(0, top + 8.5, name, 8, weight=700))
         for k, (attention, color) in enumerate((("naive", b.ORANGE), ("flash", b.BLUE))):
             v = field(b.app("latency", f"{size}_{attention}_2048x1024"))
-            yy = top + k * 7.4
-            out.append(b.rect(left, yy, pw * v / unit_max, 6.6, color, 0.8))
-            out.append(b.text(left + pw * v / unit_max + 2, yy + 5.4, f"{v:,.0f}", 6.2))
-        top += 19.5
+            yy = top + k * 6.6
+            out.append(b.rect(left, yy, pw * v / unit_max, 5.9, color, 0.8))
+            out.append(b.text(left + pw * v / unit_max + 2, yy + 5, f"{v:,.0f}", 6.2))
+        top += 17.5
     out.append(b.line(left, 11, left, h - 2, b.AXIS, 0.5))
     return b.svg(w, h, out, title)
 
@@ -64,37 +64,37 @@ def examples_grid():
 
 def page():
     css = """
-body { font: 6.5mm/1.28 "Gill Sans", "Helvetica Neue", sans-serif; padding: 13mm 24mm 8mm; justify-content: space-between }
+body { font: 6.2mm/1.25 "Gill Sans", "Helvetica Neue", sans-serif; padding: 9mm 24mm 5mm; justify-content: space-between }
 header, .hero, .band { flex: none }
 header { display: flex; justify-content: space-between; align-items: flex-end }
 h1 { font-size: 21mm; line-height: 1.05; font-weight: 600 } header p { font-size: 9mm; margin: 2mm 0 0 }
 header .who { text-align: right; font-size: 7.6mm; white-space: nowrap }
-h2 { font-size: 10.6mm; font-weight: 600; line-height: 1.15; border-top: 1.4mm solid #0e2f5e; color: #0e2f5e;
+h2 { font-size: 10mm; font-weight: 600; line-height: 1.15; border-top: 1.4mm solid #0e2f5e; color: #0e2f5e;
   padding-top: 2mm; margin-bottom: 2.5mm }
 h3 { font-size: 7.6mm; font-weight: 600; margin-bottom: 1.5mm }
 p { margin-bottom: 2mm }
 .take { background: #e8f0fb; padding: 2mm 4mm; margin: 0 }
 .take b { color: #a3360a }
-.hero { display: grid; grid-template-columns: 318mm 218mm; column-gap: 10mm }
+.hero { display: grid; grid-template-columns: 288mm 248mm; column-gap: 10mm }
 .grid { display: grid; grid-template-columns: repeat(4, 1fr); gap: 1.2mm; margin-bottom: 2mm }
 .grid img { width: 100%; display: block } .grid b { font-weight: 600; text-align: center; font-size: 6.8mm; line-height: 1.1 }
 .under { margin-top: 1.5mm }
-.repro .row svg { zoom: .9 } .repro > .row { justify-content: space-around }
+.repro .row svg { zoom: .86 } .repro > .row { justify-content: space-around }
 .net .three > div > svg:first-child { margin-bottom: 0 } .under table { margin: 0 }
 .code { text-align: center } .code img { width: 40mm; display: block } .code p { margin: 1mm 0 0; font-size: 5.6mm }
-.paper .fig > svg { width: 77% !important; margin: 1mm auto 2mm }
+.paper .fig > svg { width: 74% !important; margin: 0 auto 1mm }
 .hero .quad { gap: 3mm; margin: 0 } .quad figcaption { font-size: 6.8mm; margin-top: 1mm }
 .hero aside { display: flex; flex-direction: column; justify-content: space-between }
 .big b { display: block; font-size: 17mm; line-height: 1.05; color: #0e2f5e; font-weight: 600 }
 .big { margin-bottom: 2mm }
-.hero .legend { font-size: 6mm; margin: 0 }
+.hero .legend { font-size: 5.4mm; margin: 0; gap: 1mm 3.6mm; flex-wrap: nowrap }
 .two { display: grid; grid-template-columns: 266mm 266mm; column-gap: 14mm }
 .three { display: grid; grid-template-columns: repeat(3, 172mm); column-gap: 15mm }
 .row { display: flex; justify-content: space-between }
-table { font-size: 6.4mm; margin: 1mm 0 2.5mm } th, td { padding: .8mm 2mm .8mm 0; white-space: nowrap }
+table { font-size: 6.4mm; margin: 1mm 0 2.5mm } th, td { padding: .55mm 2mm .55mm 0; white-space: nowrap }
 tr.hi td { background: #e8f0fb }
 .legend { font-size: 6mm; margin: 1mm 0 2mm }
-.algo { font-size: 6.6mm !important; line-height: 7.1mm !important; margin: 1mm 0 }
+.algo { font-size: 6.6mm !important; line-height: 6.7mm !important; margin: 1mm 0 }
 .algo .step { width: 6mm }
 .video img { width: 34mm }
 .refs { font-size: 4.8mm }
@@ -114,7 +114,7 @@ tr.hi td { background: #e8f0fb }
         "be shrunk and small objects disappear.</p>"
         "<p>Left: in each row both get the <b>same time</b>. FlashAttention affords a larger input and finds what is "
         "in the dashed box. These are four of the clearest cases in 20 validation images, not typical ones.</p>"
-        f"{d.tradeoff(218, 104)}"
+        f"{d.tradeoff(248, 94)}"
         "<p style='margin:0'>EoMT-L, Tesla T4, 500 Cityscapes images. Each point is one input size. Small classes: "
         "pole, sign, light, person, rider.</p></aside></div>"
         f"<div class='two under'><div>{budget_table()}</div><div>"
@@ -140,12 +140,14 @@ tr.hi td { background: #e8f0fb }
         f"<div class='row'><div><div class='row'>{''.join(b.speedup_chart(s, i == 0) for i, s in enumerate(b.SETTINGS))}</div>"
         f"{b.legend([(b.BLUE, 'our measurement'), (b.MUTED, 'paper, Figure 5')])}</div>{b.memory_chart()}</div>"
         f"<div class='two'><div>{b.t4_table()}"
-        "<p>We ran the authors’ CUDA kernel with our own benchmarks (batch 8, 12 heads, d = 64, fp16). Below "
+        "<p><b>We coded the FlashAttention CUDA kernel</b>; the timings here use the authors’ one (batch 8, "
+        "12 heads, d = 64, fp16). Below "
         "N = 1024 standard attention waits for the CPU, which inflates the ratio. Error against fp32: at most "
         "0.43× that of standard attention in fp16.</p></div>"
         f"<div><h3>BERT-large to 72.0% accuracy, 8 A100 80 GB</h3>{b.bert_table()}"
         "<p>Ours: 5 runs of the authors’ MLPerf code. Nvidia and authors: 10 published runs each, on their own "
-        "machines. The speed gain matches theirs (1.06×); our gain in minutes could still be chance.</p></div></div></div>"
+        "machines. The speed gain matches theirs (1.06×); our gain in minutes could still be chance.</p></div></div>"
+        + "</div>"
     )
     network = (
         "<div class='band net'><h2>Our measurements inside a segmentation network (EoMT-S, B, L on a Tesla T4)</h2>"

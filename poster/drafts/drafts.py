@@ -63,8 +63,8 @@ def tradeoff(w, h):
                f"same accuracy, {t_naive / t_flash:.1f}× faster", 6.6, "middle", weight=700),
         b.text(x(65), y(75.7), "FlashAttention", 7, color=b.INK, weight=700),
         b.rect(x(65) - 6, y(75.7) - 4, 4, 4, b.BLUE),
-        b.text(x(800), y(72.6), "Standard attention", 7, weight=700),
-        b.rect(x(800) - 6, y(72.6) - 4, 4, 4, b.ORANGE),
+        b.text(x(800), y(72.0), "Standard attention", 7, weight=700),
+        b.rect(x(800) - 6, y(72.0) - 4, 4, 4, b.ORANGE),
         b.text(x(92) + 3, y(CURVES["naive"][0][1]) + 6, "768×384", 5.6, color=b.MUTED),
         b.text(x(t_naive), y(top_iou) + 8, "1536×768", 5.6, "end", b.MUTED),
     ]
