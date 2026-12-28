@@ -114,10 +114,7 @@ def run_with_gradients(fn, q, k, v, grad, dtype):
 
 
 def check_gradients(q, k, v, mask=None):
-    """
-    Same criterion as check_fp16, for the output and the gradients of k and v. Not dq: the
-    authors' backward has a race condition on it, see attn.py.
-    """
+    """Same criterion as check_fp16, for the output and the three gradients."""
     from attn import FlashAttention
 
     grad = torch.randn_like(q)
@@ -134,21 +131,20 @@ def check_gradients(q, k, v, mask=None):
     naive_results = run_with_gradients(naive, q, k, v, grad, torch.float16)
     refs = run_with_gradients(naive, q, k, v, grad, torch.float32)
 
-    # With one key, dk is exactly 0. Naive finds 0, but the kernel uses O as rounded to fp16, so
-    # it finds that rounding error instead. From about 8 keys on, naive is worse.
-    # The bound: O is off by at most 2^-11 of its value, which reaches dk through
-    # D = sum(grad * O), then a product with q, and the division by sqrt(64).
+    # With one key, dq and dk are exactly 0. Naive finds 0, but the kernel uses O as rounded to
+    # fp16, so it finds that rounding error instead. From about 8 keys on, naive is worse.
+    # The bound: O is off by at most 2^-11 of its value, which reaches dq and dk through
+    # D = sum(grad * O), then a product with k or q, and the division by sqrt(64).
     atol = dict.fromkeys(("out", "dq", "dk", "dv"), 1e-6)
     fewest_keys = q.size(2) if mask is None else mask.sum(dim=-1).min()
     if fewest_keys < 8:
         d_error = 2**-11 * (grad.float() * refs[0]).abs().sum(dim=-1, keepdim=True)
+        atol["dq"] += (d_error * k.float().abs().amax(dim=-2, keepdim=True)).max() / 8
         atol["dk"] += (d_error * q.float().abs()).sum(dim=-2).max() / 8
 
     for name, x, x_naive, ref in zip(
         ("out", "dq", "dk", "dv"), results, naive_results, refs
     ):
-        if name == "dq":
-            continue
         error, naive_error = (x - ref).abs(), (x_naive - ref).abs()
         assert error.max() <= 2 * naive_error.max() + atol[name], name
         assert error.mean() <= 2 * naive_error.mean() + atol[name], name
