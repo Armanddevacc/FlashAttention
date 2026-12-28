@@ -7,10 +7,10 @@
 small classes (green = flash only, orange = standard only). Excerpt computed offline, on a
 [Cityscapes](https://www.cityscapes-dataset.com/) demo sequence without ground truth.
 
-![Four crops comparing camera image, ground truth, standard attention and FlashAttention at the same time per image](application/docs/figures/examples/combined_grid_anonymized.png)
+![Four crops comparing camera image, ground truth, standard attention and FlashAttention at the same time per image](application/docs/figures/examples/combined_grid.png)
 
 In each row both get the same time, and FlashAttention's larger input finds what is in the dashed box. These are four
-of the clearest cases in 20 validation images, not typical ones. The licence plate is blurred.
+of the clearest cases in 20 validation images, not typical ones.
 
 Images from the [Cityscapes dataset](https://www.cityscapes-dataset.com/) (M. Cordts et al., *The Cityscapes Dataset
 for Semantic Urban Scene Understanding*, CVPR 2016), for non-commercial research use.
