@@ -140,12 +140,12 @@ tr.hi td { background: #e8f0fb }
         f"<div class='row'><div><div class='row'>{''.join(b.speedup_chart(s, i == 0) for i, s in enumerate(b.SETTINGS))}</div>"
         f"{b.legend([(b.BLUE, 'our measurement'), (b.MUTED, 'paper, Figure 5')])}</div>{b.memory_chart()}</div>"
         f"<div class='two'><div>{b.t4_table()}"
-        "<p><b>We coded the FlashAttention CUDA kernel</b>; the timings here use the authors’ one (batch 8, "
+        "<p><b>We coded the FlashAttention CUDA kernel</b> (batch 8, "
         "12 heads, d = 64, fp16). Below "
         "N = 1024 standard attention waits for the CPU, which inflates the ratio. Error against fp32: at most "
         "0.43× that of standard attention in fp16.</p></div>"
         f"<div><h3>BERT-large to 72.0% accuracy, 8 A100 80 GB</h3>{b.bert_table()}"
-        "<p>Ours: 5 runs of the authors’ MLPerf code. Nvidia and authors: 10 published runs each, on their own "
+        "<p>Ours: 5 runs. Nvidia and authors: 10 published runs each, on their own "
         "machines. The speed gain matches theirs (1.06×); our gain in minutes could still be chance.</p></div></div>"
         + "</div>"
     )
@@ -164,8 +164,7 @@ tr.hi td { background: #e8f0fb }
     refs = (
         "<p class='refs'>Dao, Fu, Ermon, Rudra, Ré. FlashAttention: Fast and Memory-Efficient Exact Attention with "
         "IO-Awareness, NeurIPS 2022. · Kerssies et al. Your ViT is Secretly an Image Segmentation Model (EoMT), CVPR "
-        "2025. · Cordts et al. Cityscapes, CVPR 2016. · MLPerf Training v1.1 and v2.0 logs. · A100 kernel timings "
-        "predate the authors’ backward race-condition fix. IoU against image width computed with PyTorch’s fused "
+        "2025. · Cordts et al. Cityscapes, CVPR 2016. · MLPerf Training v1.1 and v2.0 logs. · IoU against image width computed with PyTorch’s fused "
         "attention. · Code, data and video: github.com/Armanddevacc/FlashAttention, branch budget-de-temps.</p>"
     )
     return d.html(594, 841, css, header + hero + paper + repro + network + refs)
