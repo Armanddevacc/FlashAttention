@@ -1,0 +1,77 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Résultats attendus</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav>
+<h1>Résultats attendus des expériences</h1>
+<p>Ce sont des <strong>hypothèses à confirmer par la mesure</strong>, pas des résultats. Les parts de FLOPs et les tailles de matrices sont calculées ; les accélérations et les gains de résolution sont des estimations d'ordre de grandeur, déduites du papier FlashAttention et d'un raisonnement sur la bande passante de la T4. Les réfuter est aussi un résultat.</p>
+
+<h2>Calcul de base : la part de l'attention</h2>
+<p>Dans un bloc ViT, l'attention pèse N / (N + 6d) des FLOPs, avec N le nombre de tokens et d la largeur du modèle (384 pour S, 768 pour B). En patchs de 16 :</p>
+<table><thead><tr><th>Tokens N</th><th>Exemple</th><th>Part FLOPs, EoMT-S</th><th>Part FLOPs, EoMT-B</th></tr></thead><tbody>
+<tr><td>1 025</td><td>512 × 512</td><td>31 %</td><td>18 %</td></tr>
+<tr><td>2 305</td><td>768 × 768</td><td>50 %</td><td>33 %</td></tr>
+<tr><td>4 097</td><td>1024 × 1024</td><td>64 %</td><td>47 %</td></tr>
+<tr><td>8 193</td><td>2048 × 1024 (Cityscapes natif)</td><td>78 %</td><td>64 %</td></tr>
+</tbody></table>
+<p>La part du <strong>temps</strong> est plus grande que la part des FLOPs pour l'attention naïve, qui est limitée par la mémoire : elle écrit puis relit les matrices S et P. À 4 097 tokens avec 12 têtes en fp16, une matrice P fait 0,4 Go ; à 8 193 tokens, 1,6 Go.</p>
+
+<h2>Partie 1 : reproduction (chantier du binôme)</h2>
+<table><thead><tr><th>Expérience</th><th>Résultat attendu</th><th>Ce qui serait un signal d'alerte</th></tr></thead><tbody>
+<tr><td>Exactitude</td><td>Erreur relative d'ordre 10⁻³ ou moins en fp16 contre fp64, du même ordre que l'attention naïve en fp16 ; gradcheck fp64 réussi.</td><td>Erreur qui croît vite avec N, ou gradient qui ne passe pas gradcheck : bug de rescaling du softmax en ligne ou du backward.</td></tr>
+<tr><td>Mémoire contre N</td><td>Naïf : pente 2 en échelle log-log (quadratique). Fusionné : pente 1 (linéaire), quasi plate devant le naïf.</td><td>Une pente du fusionné proche de 2 : une matrice est matérialisée quelque part.</td></tr>
+<tr><td>Temps contre N</td><td>Accélération sur le naïf qui croît avec N, comme dans le papier. Elle est plus faible sur T4 que sur A100 : la SRAM est plus petite, les blocs aussi (papier, annexe, figure 8). Ordre de grandeur : de ×1 à ×1,5 vers N=1 000, de ×1,5 à ×3 vers N=4 000 et plus, sur le forward.</td><td>Aucune accélération à grand N.</td></tr>
+<tr><td>Contre SDPA et xformers</td><td>Le kernel CUDA du binôme est probablement <strong>au mieux égal</strong> à SDPA (backend memory-efficient sur T4) et à xformers, qui sont plus optimisés. Il bat nettement le naïf.</td><td>Ce n'est pas un échec : la proposition compare « naïf contre fusionné », pas contre l'industrie.</td></tr>
+<tr><td>Roofline et IO</td><td>Naïf près du toit de bande passante, fusionné nettement plus proche du toit de calcul. Les accès HBM du naïf croissent comme N², ceux du fusionné comme N·d²/M.</td><td></td></tr>
+</tbody></table>
+
+<h2>Partie 2 : détecteur EoMT-S et EoMT-B</h2>
+
+<h3>Latence et part de l'attention (T4, batch 1)</h3>
+<ul>
+<li>La latence du naïf croît plus vite que celle du fusionné. Elle est quadratique au-delà d'environ 2 000 tokens, alors que le fusionné reste proche de linéaire sur le domaine mesuré.</li>
+<li>En combinant les parts ci-dessus avec une accélération de l'attention de l'ordre de ×2,5 à grand N, on attend un gain de bout en bout d'environ <strong>×1,1 à ×1,2 à 512 px</strong>, <strong>×1,5 à ×1,8 à 1024 px pour EoMT-S</strong> et <strong>×1,4 à ×1,6 pour EoMT-B</strong>. Ces valeurs sont des estimations : les mesures décideront.</li>
+<li>EoMT-S doit donc montrer un gain plus grand qu'EoMT-B à résolution égale, parce que l'attention y pèse plus. Plus le modèle grossit, plus le gain se dilue.</li>
+<li>Le naïf n'a pas de limite de mémoire en inférence batch 1 jusqu'à environ 8 000 tokens (la matrice est transitoire, 1,6 Go). La limite est donc la <strong>latence</strong>, pas la mémoire, en inférence. En entraînement, la mémoire est le mur.</li>
+</ul>
+
+<h3>Résolution maximale sous budget</h3>
+<p>Si le coût total est de la forme aN + bN², l'attention fusionnée réduit b d'un facteur 2 à 3. À budget fixe, cela se traduit par environ <strong>10 à 25 % de résolution en plus sur le côté</strong> (par exemple 1024 → 1200 à 1250 px), plus pour S que pour B. C'est un gain réel mais <strong>modeste</strong>, et la proposition l'avait signalé comme risque principal. Il vaut mieux l'annoncer ainsi que de promettre un doublement.</p>
+
+<h3>Précision sur Cityscapes (checkpoint, sans fine-tuning)</h3>
+<ul>
+<li>Les classes <strong>grandes</strong> (route, voiture, bâtiment) sont presque plates en fonction de la résolution.</li>
+<li>Les classes <strong>fines et petites</strong> (panneau, feu, poteau) montent avec la résolution, et sont les plus sensibles. En passant de la moitié de la résolution à la résolution native, on attend plusieurs points d'IoU, peut-être plus de dix pour les classes les plus fines.</li>
+<li>Au-delà de la résolution native, la courbe se tasse ou baisse : agrandir l'image n'ajoute pas d'information, et le modèle n'a pas vu ces échelles à l'entraînement. L'effet utile de la haute résolution est donc surtout de <strong>ne pas devoir réduire</strong> l'image.</li>
+<li>Les deux attentions donnent <strong>le même IoU</strong> à résolution égale (à l'erreur fp16 près). La différence d'IoU entre naïf et fusionné vient uniquement de la résolution atteinte sous le budget.</li>
+<li>Le nombre de points gagnés dépend de la position du budget sur la courbe. Si le budget permet déjà la résolution native avec le naïf, il n'y a pas de gain d'IoU à montrer : choisir le budget ou le GPU en conséquence est un choix d'expérience à justifier, pas à ajuster après coup.</li>
+</ul>
+
+<h3>Entraînement (optionnel)</h3>
+<ul>
+<li>Pertes identiques entre naïf et fusionné, aux erreurs fp16 près.</li>
+<li>Le fusionné consomme moins de mémoire et tourne plus vite par pas. Le naïf <strong>dépasse les 16 Go de la T4</strong> à haute résolution, parce que S et P sont gardées pour le backward dans toutes les couches. C'est le seul endroit où l'on peut dire « impossible sans FlashAttention » sur ce matériel.</li>
+</ul>
+
+<h3>Démo vidéo</h3>
+<ul>
+<li>À gauche, le naïf à sa résolution maximale sous le budget ; à droite, le fusionné à la sienne.</li>
+<li>La différence visible est surtout sur les objets fins et lointains : poteaux, feux, panneaux. Les contours sont plus stables d'une image à l'autre, avec moins de clignotement sur les petites régions.</li>
+<li>Sur les grandes classes, les deux vidéos se ressemblent presque. La démo est qualitative : elle illustre les chiffres, elle ne les remplace pas.</li>
+</ul>
+
+<h2>Extension spatio-temporelle (optionnelle)</h2>
+<p>Résultat attendu : le naïf sature en mémoire dès qu'on empile quelques images (8 images en 512 px donnent 8 192 tokens et environ 1,6 Go par matrice, ce qui est encore possible ; 16 images en 1024 px donnent environ 103 Go, impossible). Le fusionné traite ces longueurs avec une mémoire linéaire, au prix d'un temps qui reste quadratique en calcul.</p>
+
+<h2>Ce que l'on ne peut pas attendre</h2>
+<ul>
+<li>Une résolution doublée sous le même budget.</li>
+<li>Une différence d'AP ou d'IoU à résolution égale entre naïf et fusionné.</li>
+<li>Que notre kernel batte SDPA ou xformers.</li>
+<li>Des résultats T4 qui se transposent tels quels sur A100 : les accélérations y sont plus fortes.</li>
+</ul>
+</body></html>

@@ -1,0 +1,52 @@
+{
+  "phase": "evaluate",
+  "model": "cityscapes-large",
+  "attention": "flash",
+  "resolution": [
+    672,
+    1344
+  ],
+  "tokens": 3528,
+  "images": 500,
+  "seconds": 172.05027741999993,
+  "dtype": "float16",
+  "status": "ok",
+  "iou": {
+    "road": 0.9805683590559975,
+    "sidewalk": 0.8517370117941606,
+    "building": 0.9349725799784769,
+    "wall": 0.7027295748297766,
+    "fence": 0.6947350728079222,
+    "pole": 0.6601032275820757,
+    "traffic light": 0.7189695970417997,
+    "traffic sign": 0.8049235967208137,
+    "vegetation": 0.921717504771261,
+    "terrain": 0.6696217524563935,
+    "sky": 0.9491463966187336,
+    "person": 0.8332590532471369,
+    "rider": 0.6973499333148901,
+    "car": 0.9488294342118225,
+    "truck": 0.8731564108973799,
+    "bus": 0.9066696313232715,
+    "train": 0.8224956776759798,
+    "motorcycle": 0.7520423470391501,
+    "bicycle": 0.7886929695369126
+  },
+  "miou": 0.8164063692092896,
+  "focus_miou": 0.7429210543632507,
+  "environment": {
+    "python": "3.13.16",
+    "torch": "2.11.0+cu130",
+    "cuda": "13.0",
+    "gpu": "Tesla T4",
+    "compute_capability": [
+      7,
+      5
+    ],
+    "timm": "1.0.15",
+    "lightning": "2.5.1.post0",
+    "repo_commit": "d66f8e15ac094502b2f90503da6a50ae872d2a87",
+    "eomt_commit": "aa017c34afbe023de9462b17ae6067b52fef9867",
+    "seed": 0
+  }
+}

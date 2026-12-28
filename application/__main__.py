@@ -14,6 +14,7 @@ COMMANDS = {
     "calibrate": "phase 6: measure training speed, deduce the number of epochs",
     "train": "phase 6: fine-tune EoMT-S or B on Cityscapes",
     "export": "Lightning checkpoint -> plain weight file",
+    "predictions": "segmentations of a few images, per attention and resolution",
     "demo": "side-by-side video at each attention's maximal resolution",
     "report": "tables and figures from the results",
 }

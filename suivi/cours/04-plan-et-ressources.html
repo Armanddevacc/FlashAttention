@@ -1,0 +1,204 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Plan restant, GPU et ressources</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav><h1>Plan restant, GPU et ressources</h1>
+<p>Mis à jour le 26 déc. 2026. Répartition actuelle : <strong>partenaire = chantier kernel</strong> (modules naïf + FlashAttention v1, benchmarks T4 puis A100, puis un modèle plus gros type BERT pour retrouver les accélérations du papier) ; <strong>nous = chantier détection</strong> (ViT, entraînement, latence, démo vidéo).</p>
+<h2>Contrat d'interface avec le kernel</h2>
+<p>Tout le code de détection appelle une seule fonction d'attention, pour que le remplacement soit une ligne :</p>
+<pre><code class="language-python"># tenseurs (B, H, N, d), fp16, non causal, sans masque
+out = F.scaled_dot_product_attention(q, k, v)   # provisoire (PyTorch)
+out = FlashAttention()(q, k, v)                 # kernel CUDA du binôme (module attn.py, extension attn_cuda)
+out = naive_attention(q, k, v)                  # baseline
+</code></pre>
+<p>Un seul commutateur (<code>--attn {naive,sdpa,flash}</code>) dans la config. À confirmer avec le binôme : layout des tenseurs, dtypes acceptés, <code>d</code> supportés (64 pour ViT-B, 64 pour ViT-L).</p>
+<h2>Ce qui reste, par rapport à la proposition</h2>
+<table>
+<thead>
+<tr>
+<th>Livrable de la proposition</th>
+<th>Qui</th>
+<th>Statut</th>
+<th>Remarque</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Référence naïve, kernel forward, backward, gradcheck, benchmarks du papier</td>
+<td>binôme</td>
+<td>en cours</td>
+<td>Forward v1 pas terminé, SDPA en attendant</td>
+</tr>
+<tr>
+<td>Choix du détecteur et des poids</td>
+<td>nous</td>
+<td>à faire</td>
+<td>Recommandation ci-dessous : EoMT</td>
+</tr>
+<tr>
+<td>Données Cityscapes (validation + séquences vidéo)</td>
+<td>nous</td>
+<td>à faire</td>
+<td>Inscription requise ; inférence sur image entière à vérifier</td>
+</tr>
+<tr>
+<td>EoMT-S/B (checkpoint Cityscapes) avec attention naïve : IoU de référence</td>
+<td>nous</td>
+<td>à faire</td>
+<td></td>
+</tr>
+<tr>
+<td>Latence naïve et fusionnée par résolution</td>
+<td>nous</td>
+<td>à faire</td>
+<td>Batch 1, GPU nommé, avec <code>cuda.synchronize</code></td>
+</tr>
+<tr>
+<td>Intégration du kernel, sorties identiques à l'erreur fp16 près</td>
+<td>nous + binôme</td>
+<td>bloqué par le forward</td>
+<td>Peut se tester avec SDPA</td>
+</tr>
+<tr>
+<td>Résolution max sous budget, puis IoU panneaux et feux</td>
+<td>nous</td>
+<td>à faire</td>
+<td>Résultat central</td>
+</tr>
+<tr>
+<td>Part de l'attention dans la latence</td>
+<td>nous</td>
+<td>à faire</td>
+<td>Profil par bloc</td>
+</tr>
+<tr>
+<td>Démo vidéo, comparaison côte à côte</td>
+<td>nous</td>
+<td>à faire</td>
+<td>Ajout par rapport à la proposition</td>
+</tr>
+<tr>
+<td>Extension spatio-temporelle</td>
+<td>optionnel</td>
+<td>non démarré</td>
+<td>Seulement si le reste est fini</td>
+</tr>
+<tr>
+<td>Rapport et soutenance</td>
+<td>les deux</td>
+<td>non démarré</td>
+<td>Échéance toujours à fixer</td>
+</tr>
+</tbody>
+</table>
+<h2>Trois points à trancher ou à ne pas rater</h2>
+<h3>1. Le choix du détecteur : EoMT plutôt que ViTDet</h3>
+<ul>
+<li>ViTDet n'a de l'attention globale que dans 4 blocs, les autres sont à fenêtres. Le gain de bout en bout est plafonné par cette fraction (voir <code>03-limitations.html</code>).</li>
+<li>EoMT est un ViT plat dont <strong>tous</strong> les blocs sont globaux, et il fait de la segmentation (instances ou panoptique), ce qui correspond à l'objectif « voir les panneaux segmentés dans le flux vidéo ». Le papier l'évalue avec FlashAttention-2 et <code>torch.compile</code>.</li>
+<li>Piège : EoMT s'entraîne avec de l'attention masquée (<code>attn_mask</code>), que notre kernel ne gère pas. Le « mask annealing » du papier retire ce masque en fin d'entraînement, et l'inférence se fait sans masque (PQ 56,0 contre 56,2, tableau 7). Donc : inférence sans souci, fine-tuning à faire sans masque ou à partir d'un checkpoint déjà annealé.</li>
+<li>Le gain est en inférence et en entraînement sans masque. À dire clairement dans le rapport.</li>
+</ul>
+<h3>2. Ce que « naïf contre custom » peut montrer</h3>
+<p>À poids égaux et résolution égale, les deux attentions donnent <strong>la même sortie</strong> : l'AP est identique. Entraîner les deux à la même résolution montre donc seulement qu'elles convergent pareil, avec un coût mémoire et temps différent. Le gain de détails vient de la <strong>résolution</strong> :</p>
+<ol>
+<li>Courbe IoU des classes panneau, feu et poteau en fonction de la résolution (un seul checkpoint Cityscapes, évalué à plusieurs résolutions, sans fine-tuning au départ).</li>
+<li>Courbe latence et mémoire en fonction de la résolution, naïf contre fusionné.</li>
+<li>La résolution maximale sous le budget (latence ou mémoire) est plus haute pour le fusionné, donc l'AP atteignable est plus haute.</li>
+</ol>
+<p>Proposition : fine-tuner avec l'attention fusionnée (moins de mémoire), et ne faire tourner l'entraînement naïf que sur un run court pour montrer que la perte est la même et que le pas d'entraînement est plus lent ou plus gourmand. Le fine-tuning n'est plus obligatoire avec Cityscapes (le checkpoint existe déjà), il devient une option pour adapter le modèle aux hautes résolutions. Le naïf finira en mémoire insuffisante à haute résolution : c'est un résultat, pas un échec.</p>
+<p>Ordre de grandeur de la mémoire de P en fp16 pour ViT-B (12 têtes, 12 couches), batch 1, à calculer avant de promettre quoi que ce soit : 1024 px, N≈4 100, environ 0,4 Go par matrice et par couche ; 1536 px, N≈9 200, environ 2 Go par matrice et par couche. En entraînement, S et P sont gardées pour le backward sur toutes les couches, donc le naïf dépasse 16 Go à 1536 px.</p>
+<h3>3. Le budget de 33 ms ne tiendra pas sur T4</h3>
+<p>La proposition fixe 33 ms. EoMT-L fait 128 FPS à 640 px sur H100 d'après le papier ; une T4 est environ un ordre de grandeur plus lente, et à 1024 px et plus le modèle L ne tiendra pas. Options : ViT-S ou ViT-B sur T4, ou définir le budget relatif au GPU (par exemple 100 ms sur T4) et l'écrire noir sur blanc dans le rapport. Les 33 ms restent le discours, la mesure se fait sur le GPU dont on dispose.</p>
+<h2>Choix du jeu de données : Cityscapes</h2>
+<ul>
+<li>EoMT fournit des checkpoints Cityscapes : la courbe « résolution contre détails » se mesure <strong>sans entraîner</strong>.</li>
+<li>Les séquences vidéo Cityscapes permettent la démo côte à côte naïf / fusionné.</li>
+<li>La latence et la mémoire ne dépendent pas des données : elles se mesurent avec des tenseurs aléatoires.</li>
+<li>Ce qu'on perd en laissant TT100K : le type de panneau (Cityscapes n'a qu'une classe « panneau »), l'AP par objet, et les panneaux vraiment minuscules.</li>
+<li>Réserve : les chiffres du papier EoMT sur Cityscapes utilisent des crops de 1024 × 1024. L'inférence sur image entière est à tester dans le dépôt avant de s'y engager.</li>
+</ul>
+<h2>GPU : Kaggle T4 ou Colab T4 ?</h2>
+<p><strong>Kaggle en premier choix pour l'entraînement, Colab en secours.</strong></p>
+<table>
+<thead>
+<tr>
+<th></th>
+<th>Kaggle</th>
+<th>Colab gratuit</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>GPU</td>
+<td>T4 (x2 selon les périodes) ou P100</td>
+<td>T4, non garantie</td>
+</tr>
+<tr>
+<td>Quota</td>
+<td>environ 30 h par semaine par compte, affiché dans le compte (non officiel, variable)</td>
+<td>non publié, variable</td>
+</tr>
+<tr>
+<td>Session</td>
+<td>jusqu'à environ 12 h</td>
+<td>variable, coupures sur inactivité</td>
+</tr>
+<tr>
+<td>Persistance</td>
+<td><code>/kaggle/working</code> conservé à la fin d'une session « Save &amp; Run All » ; datasets réutilisables</td>
+<td>rien, sauf Drive monté</td>
+</tr>
+<tr>
+<td>Datasets</td>
+<td>uploadables une fois, montés à chaque session</td>
+<td>à retélécharger ou à monter depuis Drive</td>
+</tr>
+</tbody>
+</table>
+<p>À retenir :</p>
+<ul>
+<li>Prendre le <strong>T4 et pas le P100</strong> : le kernel du binôme est compilé pour <code>sm_75</code> (flags <code>gencode</code> dans <code>setup.py</code>) et Triton exigerait aussi une architecture récente ; le P100 est en 6.0.</li>
+<li>Deux comptes Kaggle (un par personne) donnent environ 60 h par semaine.</li>
+<li>Les chiffres de quota viennent de sources non officielles : regarder la valeur affichée dans le compte avant de planifier. Sources : <a href="https://www.kaggle.com/docs/efficient-gpu-usage.md">Kaggle, efficient GPU usage</a>, <a href="https://research.google.com/colaboratory/faq.html">FAQ Colab</a>.</li>
+<li>Sur T4 : <strong>fp16 seulement</strong>, pas de bf16 natif. Entraîner avec <code>GradScaler</code>, surveiller les pertes en NaN.</li>
+<li>Sur T4, <code>F.scaled_dot_product_attention</code> n'utilise <strong>pas</strong> le backend FlashAttention de PyTorch (réservé à Ampere ou plus récent) mais le backend « memory-efficient ». Il est fusionné lui aussi, mais ce n'est pas la même chose que sur A100 : le noter quand on compare à notre kernel.</li>
+<li>Pour les mesures de latence, fixer <strong>un seul GPU</strong> (un seul des deux T4), fixer les horloges si possible, et faire le warmup. Les comparaisons se font toujours sur la même machine.</li>
+<li>Les benchmarks A100 du binôme se feront ailleurs (Colab payant, cluster de l'école) : les chiffres T4 et A100 ne se mélangent pas dans une même courbe.</li>
+<li>Le papier lui-même a des courbes T4 (annexe, figure 8) avec un gain plus faible que sur A100, parce que la SRAM est plus petite : c'est cohérent avec l'analyse IO, à citer.</li>
+</ul>
+<h2>Ressources, par tâche</h2>
+<p>Les liens ci-dessous n'ont pas tous été ouverts ; vérifier qu'ils répondent avant de s'appuyer dessus.</p>
+<p><strong>Détecteur et données</strong></p>
+<ul>
+<li>Dépôt EoMT (<code>tue-mps/eomt</code> sur GitHub) : code d'entraînement, checkpoints COCO / ADE20K / Cityscapes, configs. Papier dans <code>literature/papers/07-eomt.pdf</code>.</li>
+<li><strong>Cityscapes</strong> (inscription requise, licence non commerciale) : images 2048 × 1024 (8 192 tokens en patchs de 16), segmentation sémantique avec panneau, feu et poteau, séquences de 30 images (<code>leftImg8bit_sequence</code>) pour la démo vidéo.</li>
+<li>Repli pour la vidéo : BDD100K (clips 30 images/s, 1280 × 720).</li>
+<li>Extension optionnelle : Tsinghua-Tencent 100K (images fixes 2048 × 2048, boîtes et masques de panneaux, 200+ classes) pour lire le type de panneau et mesurer une AP petits objets. Images fixes uniquement, panneaux chinois.</li>
+</ul>
+<p><strong>Kernel et attention (pour comprendre ce que le binôme livre)</strong></p>
+<ul>
+<li>Le kernel du binôme est en <strong>CUDA écrit à la main</strong> (<code>csrc/attn.cu</code>), pas en Triton. Sa feuille de route est <code>ROADMAP.md</code> dans son dépôt.</li>
+<li><code>Dao-AILab/flash-attention</code> : implémentation officielle, utile comme référence de lecture, pas comme dépendance sur T4.</li>
+<li>Documentation PyTorch de <code>torch.nn.attention.sdpa_kernel</code> : permet de forcer un backend (math, efficient, flash) pour la baseline.</li>
+<li><code>xformers</code> (memory-efficient attention) : troisième comparaison demandée par la proposition.</li>
+</ul>
+<p><strong>Mesure</strong></p>
+<ul>
+<li><code>torch.cuda.Event</code> avec <code>synchronize</code>, <code>torch.cuda.max_memory_allocated</code>, <code>torch.profiler</code> pour la part de l'attention par bloc.</li>
+<li>Article sur le roofline : Williams et al. 2009 (non téléchargé, voir <code>literature/README.md</code>).</li>
+<li>Pour la métrique : IoU par classe de Cityscapes (panneau, feu, poteau) à chaque résolution, plus un IoU restreint aux petites régions si le temps le permet. <code>pycocotools</code> et AP_S seulement si TT100K est ajouté.</li>
+</ul>
+<p><strong>Papiers déjà dans <code>literature/</code></strong> : 08-streampetr pour le flux vidéo avec FlashAttention, 09-iterative-patch-selection pour justifier la haute résolution, 10-natten pour le contrepoint attention locale.</p>
+<h2>Prochaines actions</h2>
+<ol>
+<li>Interface déjà fixée dans le dépôt du binôme : <code>forward(q, k, v, key_padding_mask=None)</code>, tenseurs <code>(B, H, N, 64)</code>, fp16. À nous d'appeler le module, sans masque en inférence.</li>
+<li>Nous : récupérer EoMT + un checkpoint, le faire tourner en inférence sur une image avec <code>--attn sdpa</code> et <code>--attn naive</code>, vérifier que les sorties coïncident.</li>
+<li>Nous : script de latence et mémoire par résolution (naïf et SDPA), sur T4 Kaggle. C'est déjà un résultat de la partie 2, sans attendre le kernel.</li>
+<li>Nous : pipeline Cityscapes, IoU par classe à plusieurs résolutions, puis démo vidéo sur les séquences. TT100K reste une extension optionnelle (voir plus haut).</li>
+<li>Décider la définition du budget (33 ms ou relatif à la T4) et la taille du modèle (S, B ou L).</li>
+</ol></body></html>

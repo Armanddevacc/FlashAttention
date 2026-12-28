@@ -1,8 +1,6 @@
-"""Builds the A1 poster from the recorded results:  .venv/bin/python poster/build.py
+"""Data, diagrams, charts and tables of the poster, computed from the recorded results. Used by poster.py.
 
-Writes poster.html, then poster.pdf with Google Chrome. Charts, tables and headline numbers are
-computed from the data; the prose is written by hand, so update it when the data changes.
-Lengths are in millimetres, in the page and in the figures.
+Lengths are in millimetres.
 """
 
 import csv
@@ -12,11 +10,14 @@ import math
 import re
 import statistics
 import subprocess
+import sys
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
-CHROME = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
+sys.path.insert(0, str(ROOT))
+from application.budget import pick_resolutions
+
 BERT_COMMIT = "5e18572"  # branch bert-results: our 5 full runs
 T4_COMMIT = "a938941"  # notebook with the complete Figure 8 output
 
@@ -94,8 +95,49 @@ def app(folder, name):
     )
 
 
-def latency(size, attention, resolution="2048x1024"):
-    return app("latency", f"{size}_{attention}_{resolution}")["latency_ms"]["median"]
+def budget_steps():
+    """One entry per time budget at which the pair of image sizes changes (EoMT-L)."""
+    folder = ROOT / "application/docs/data/budget"
+    latency, evaluate = (
+        [json.loads(p.read_text()) for p in sorted((folder / name).glob("*.json"))]
+        for name in ("latency", "evaluate")
+    )
+    scores = {tuple(r["resolution"]): r for r in evaluate if r["images"] == 500}
+    out, previous = [], None
+    for budget in sorted({math.ceil(r["latency_ms"]["mean"]) for r in latency}):
+        picks = pick_resolutions(latency, budget)
+        sizes = {name: picks[name]["resolution"] for name in picks}
+        if not {"naive", "flash"} <= picks.keys() or sizes == previous:
+            continue
+        previous = sizes
+        entry = {"budget": budget}
+        for name in ("naive", "flash"):
+            record = picks[name]
+            height, width = record["resolution"]
+            score = scores[
+                height, width
+            ]  # computed with flash; naive gives the same output
+            entry[name] = {
+                "size": f"{width}x{height}",
+                "ms": round(record["latency_ms"]["mean"]),
+                "miou": score["miou"],
+                "focus": score["focus_miou"],
+            }
+        out.append(entry)
+    return out
+
+
+STEPS = budget_steps()
+
+# (time per image in ms, mean IoU of the five small classes in %), one point per image size
+CURVES = {
+    name: sorted(
+        {
+            s[name]["size"]: (s[name]["ms"], 100 * s[name]["focus"]) for s in STEPS
+        }.values()
+    )
+    for name in ("naive", "flash")
+}
 
 
 # ---------------------------------------------------------------- drawing
@@ -397,28 +439,6 @@ def memory_chart():
     return svg(w, h, out, "Peak memory against sequence length")
 
 
-ATTENTIONS = [("naive", ORANGE), ("flash", BLUE), ("sdpa-efficient", AQUA)]
-
-
-def latency_chart():
-    w, h, left, pw = 131, 92, 11, 92
-    out = [text(0, 6, "Time per image (ms), 2048×1024", 6.6, weight=700)]
-    top = 13
-    for size, name in (("small", "S"), ("base", "B"), ("large", "L")):
-        out.append(text(0, top + 14, name, 8, weight=700))
-        for k, (attention, color) in enumerate(ATTENTIONS):
-            v = latency(size, attention)
-            bar = pw * v / 3500
-            yy = top + k * 7.6
-            out.append(
-                f'<path d="M{left} {yy}h{bar - 1.2:.2f}q1.2 0 1.2 1.2v4.4q0 1.2 -1.2 1.2h-{bar - 1.2:.2f}z" fill="{color}"/>'
-            )
-            out.append(text(left + bar + 2, yy + 5.5, f"{v:,.0f}", 6.2))
-        top += 27
-    out.append(line(left, 11, left, 91, AXIS, 0.5))
-    return svg(w, h, out, "Time per image for three model sizes and three attentions")
-
-
 def iou_chart():
     w, h, left, top, pw, ph = 129, 92, 13, 13, 78, 62
     res = ["1024x512", "1536x768", "2048x1024", "2560x1280"]
@@ -461,6 +481,80 @@ def iou_chart():
     return svg(w, h, out, "IoU of thin classes against image width")
 
 
+def tradeoff(w, h):
+    left, right, top, bottom = 17, 6, 9, 19
+    pw, ph = w - left - right, h - top - bottom
+
+    def x(ms):
+        return left + pw * ms / 1250
+
+    def y(v):
+        return top + ph * (1 - (v - 62) / 15)
+
+    out = [text(0, 5, "IoU on small classes (%)", 6.4, color=MUTED)]
+    for v in (64, 68, 72, 76):
+        out += [
+            line(left, y(v), left + pw, y(v), GRID),
+            text(left - 2.5, y(v) + 2.1, v, 6, "end", MUTED),
+        ]
+    out.append(line(left, y(62), left + pw, y(62)))
+    for ms in (0, 300, 600, 900, 1200):
+        out.append(text(x(ms), top + ph + 7.5, ms, 6, "middle", MUTED))
+    out.append(
+        text(
+            left + pw / 2,
+            top + ph + 16,
+            "Time per image (ms), Tesla T4",
+            6.4,
+            "middle",
+            MUTED,
+        )
+    )
+    for name, color in (("naive", ORANGE), ("flash", BLUE)):
+        pts = [(x(ms), y(v)) for ms, v in CURVES[name]]
+        out.append(polyline(pts, color, 1.3))
+        out += [dot(*p, color, 2) for p in pts]
+
+    def at(name, ms):
+        return next(v for t, v in CURVES[name] if t == ms)
+
+    # same time: vertical gap; same accuracy: horizontal gap
+    n3, f3 = at("naive", 301), at("flash", 283)
+    out += [
+        line(x(292), y(n3), x(292), y(f3), INK, 0.7),
+        text(x(312), y(n3) + 3.5, f"+{f3 - n3:.1f} points at ≈300 ms", 6.6, weight=700),
+    ]
+    top_iou, t_flash, t_naive = (
+        CURVES["flash"][-1][1],
+        CURVES["flash"][-1][0],
+        CURVES["naive"][-1][0],
+    )
+    yy = y(top_iou) - 6
+    out += [
+        arrow(x(t_naive), yy, x(t_flash) + 1, yy, INK, 0.7),
+        text(
+            x((t_flash + t_naive) / 2),
+            yy - 2.5,
+            f"same accuracy, {t_naive / t_flash:.1f}× faster",
+            6.6,
+            "middle",
+            weight=700,
+        ),
+        text(x(65), y(75.7), "FlashAttention", 7, color=INK, weight=700),
+        rect(x(65) - 6, y(75.7) - 4, 4, 4, BLUE),
+        text(x(800), y(72.0), "Standard attention", 7, weight=700),
+        rect(x(800) - 6, y(72.0) - 4, 4, 4, ORANGE),
+        text(x(92) + 3, y(CURVES["naive"][0][1]) + 6, "768×384", 5.6, color=MUTED),
+        text(x(t_naive), y(top_iou) + 8, "1536×768", 5.6, "end", MUTED),
+    ]
+    return svg(
+        w,
+        h,
+        out,
+        "Accuracy on small objects against time per image, standard attention and FlashAttention",
+    )
+
+
 # ---------------------------------------------------------------- tables
 def t4_table():
     head = "".join(f"<th>{s[0].upper() + s[1:]}</th>" for s in SETTINGS)
@@ -496,54 +590,3 @@ def bert_table():
         + ratio(minutes["nvidia"][0], minutes["ours"][0])
         + "</tr></table>"
     )
-
-
-def page():
-    best = max(float(FIG5[s, 4096]["speedup"]) for s in SETTINGS)
-    ours, nvidia = bert("ours", "minutes")[0], bert("nvidia", "minutes")[0]
-    values = {
-        "SPEEDUP": f"{best:.1f}×",
-        "MEMORY": f"{MEMORY['naive', 4096] / MEMORY['flash', 4096]:.0f}×",
-        "BERT_MIN": f"{ours:.1f} min",
-        "BERT_NVIDIA": f"{nvidia:.1f}",
-        "SDPA": f"{latency('large', 'flash') / latency('large', 'sdpa-efficient'):.1f}–"
-        f"{latency('small', 'flash') / latency('small', 'sdpa-efficient'):.1f}×",
-        "STANDARD_DIAGRAM": standard_diagram(),
-        "FLASH_DIAGRAM": flash_diagram(),
-        "SPEEDUP_CHARTS": "".join(
-            speedup_chart(s, i == 0) for i, s in enumerate(SETTINGS)
-        ),
-        "SPEEDUP_LEGEND": legend(
-            [(BLUE, "our measurement"), (MUTED, "paper, Figure 5")]
-        ),
-        "MEMORY_CHART": memory_chart(),
-        "T4_TABLE": t4_table(),
-        "BERT_TABLE": bert_table(),
-        "LATENCY_CHART": latency_chart(),
-        "LATENCY_LEGEND": legend(
-            [(ORANGE, "standard"), (BLUE, "Flash"), (AQUA, "PyTorch SDPA")]
-        ),
-        "IOU_CHART": iou_chart(),
-    }
-    html = (HERE / "template.html").read_text()
-    for key, value in values.items():
-        html = html.replace("{{" + key + "}}", value)
-    assert "{{" not in html, "a placeholder was not filled"
-    return html
-
-
-if __name__ == "__main__":
-    (HERE / "poster.html").write_text(page())
-    subprocess.run(
-        [
-            CHROME,
-            "--headless",
-            "--disable-gpu",
-            "--no-pdf-header-footer",
-            f"--print-to-pdf={HERE / 'poster.pdf'}",
-            (HERE / "poster.html").as_uri(),
-        ],
-        check=True,
-        capture_output=True,
-    )
-    print("written to", HERE / "poster.pdf")

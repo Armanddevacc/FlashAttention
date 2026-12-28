@@ -1,0 +1,75 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Temps et coûts</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav>
+<h1>Temps et coûts</h1>
+<p>Estimations du 26/12/2026, <strong>non mesurées</strong>. Les temps GPU viennent d'un calcul de FLOPs avec une T4 supposée à 15 TFLOPs/s effectifs en fp16, puis majorés pour tenir compte de la mémoire, du chargement des données et des pertes. Les prix de GPU payants n'ont pas été vérifiés. Les chiffres du binôme viennent de son <code>ROADMAP.md</code>.</p>
+
+<h2>Calcul de base : durée d'un passage avant sur T4</h2>
+<p>FLOPs d'un passage avant, avec 24·N·d²·L pour la partie linéaire et 4·N²·d·L pour l'attention (L couches). Temps à 15 TFLOPs/s, borne basse ; en pratique multiplier par 1,5 à 2.</p>
+<table><thead><tr><th>Résolution (N)</th><th>S : TFLOP, part attention, temps</th><th>B</th><th>L</th></tr></thead><tbody>
+<tr><td>1024×512 (2 048)</td><td>0,16 · 47 % · 0,01 s</td><td>0,50 · 31 % · 0,03 s</td><td>1,65 · 25 % · 0,11 s</td></tr>
+<tr><td>1536×768 (4 608)</td><td>0,59 · 67 % · 0,04 s</td><td>1,57 · 50 % · 0,10 s</td><td>4,87 · 43 % · 0,32 s</td></tr>
+<tr><td>2048×1024 (8 192)</td><td>1,58 · 78 % · 0,11 s</td><td>3,87 · 64 % · 0,26 s</td><td>11,5 · 57 % · 0,77 s</td></tr>
+<tr><td>2560×1280 (12 800)</td><td>3,56 · 85 % · 0,24 s</td><td>8,21 · 74 % · 0,55 s</td><td>23,8 · 68 % · 1,59 s</td></tr>
+</tbody></table>
+<p>Conséquences : <strong>le budget de 33 ms ne tient sur T4 que pour S vers 1024×512</strong>, et un budget de 100 ms vers 1536×768. Plus haut, l'attention pèse 67 à 85 % des FLOPs de S, ce qui est la zone où le gain est le plus grand. Le budget relatif à la T4 prévu dans le plan est donc nécessaire, pas facultatif.</p>
+
+<h2>Temps GPU par phase (T4 Kaggle)</h2>
+<table><thead><tr><th>Phase</th><th>Hypothèses</th><th>GPU</th></tr></thead><tbody>
+<tr><td>0. Vérifications</td><td>Téléchargement (1,7 Go de checkpoints), chargement en fp16, test fp16 contre fp32</td><td>~1 h</td></tr>
+<tr><td>1. Latence et mémoire</td><td>S, B, L × 3 attentions × 4 à 6 résolutions, 20 passes de chauffe et 100 mesurées</td><td>~1 h</td></tr>
+<tr><td>2. IoU contre résolution</td><td>EoMT-L, 500 images de validation × 4 résolutions (2,8 s cumulées par image à la borne basse, ×1,5 à 2), avec SDPA ; avec le naïf, une exécution de plus</td><td>~1 à 1,5 h par attention, 2 à 3 h au total</td></tr>
+<tr><td>3. Kernel du binôme, N de 4 000 à 8 000</td><td>Comparaison à SDPA puis latence</td><td>~1 h</td></tr>
+<tr><td>4-5. Budget et démo</td><td>Clip de 30 s à 17 images/s (~510 images) × 2 versions, avec L (~1 s par image)</td><td>~0,5 h</td></tr>
+<tr><td>6a. Fine-tuning d'EoMT-S</td><td>Cityscapes train, 2 975 images, crops 1024×1024. Environ 1,5 TFLOP par image en entraînement, soit 15 à 25 min par époque. 20 à 30 époques (la config L en fait 107 depuis DINOv2, mais on part d'un checkpoint COCO)</td><td><strong>~6 à 12 h</strong></td></tr>
+<tr><td>6b. Comparaison naïf / SDPA / kernel à l'entraînement</td><td>200 pas × 3 attentions × 2 résolutions, mémoire de pointe</td><td>~1 à 2 h</td></tr>
+<tr><td>6c. Fine-tuning d'EoMT-B (optionnel)</td><td>Environ 3 fois plus cher que S, quelques époques</td><td>~10 à 25 h</td></tr>
+<tr><td><strong>Total sans B</strong></td><td></td><td><strong>~14 à 22 h</strong></td></tr>
+<tr><td>Total avec B</td><td></td><td>~25 à 45 h</td></tr>
+</tbody></table>
+<p>Les valeurs de 6a et 6c sont les plus incertaines : elles dépendent de la vitesse réelle d'entraînement sur T4, qui n'a pas été mesurée. Une première mesure de 50 pas donne l'estimation fiable.</p>
+
+<h2>Quota et sessions</h2>
+<ul>
+<li>Kaggle donne environ 30 h de GPU par semaine par compte (chiffre non officiel, à lire dans le compte) et des sessions d'environ 12 h. Deux comptes font environ 60 h par semaine.</li>
+<li>Le total sans B (14 à 22 h) tient dans une semaine d'un compte ; avec B, dans deux semaines ou deux comptes.</li>
+<li>Un fine-tuning de 6 à 12 h est limité par la durée d'une session : prévoir des checkpoints toutes les 30 minutes et une reprise.</li>
+<li>Rappel : <code>attn_cuda</code> doit être recompilé à chaque session.</li>
+</ul>
+
+<h2>Coûts en argent</h2>
+<table><thead><tr><th>Poste</th><th>Coût</th><th>Remarque</th></tr></thead><tbody>
+<tr><td>Notre chaîne de détection sur Kaggle</td><td><strong>0 €</strong></td><td>Dans le quota gratuit.</td></tr>
+<tr><td>Cityscapes</td><td>0 €</td><td>Licence non commerciale, inscription requise.</td></tr>
+<tr><td>Checkpoints EoMT</td><td>0 €</td><td>Licence MIT.</td></tr>
+<tr><td>Repli payant : fine-tuning de S sur un A100 au lieu de la T4</td><td>de l'ordre de 5 à 10 €</td><td>Hypothèse : A100 environ 3 à 5 fois plus rapide que la T4, soit ~3 h, à un prix de location de 1 à 2 € de l'heure. <strong>Prix non vérifié.</strong></td></tr>
+<tr><td>Partie du binôme : benchmarks A100 et BERT</td><td>~115 $ pour le run 8×A100 selon son <code>ROADMAP.md</code>, plus le travail sur un seul GPU</td><td>Estimation du binôme (Lambda à 14,32 $/h, 8 h). À confirmer avant de louer. Possibilité de crédits école ou cloud.</td></tr>
+</tbody></table>
+
+<h2>Temps humain (hors GPU)</h2>
+<table><thead><tr><th>Tâche</th><th>Estimation</th></tr></thead><tbody>
+<tr><td>Installation, EoMT en fp16, phase 0</td><td>3 à 4 h</td></tr>
+<tr><td>Script de latence et de mémoire (phase 1)</td><td>4 à 6 h</td></tr>
+<tr><td>Évaluation IoU par résolution, inférence image entière (phase 2)</td><td>4 à 6 h</td></tr>
+<tr><td>Intégration du kernel du binôme, comparaison à SDPA (phase 3)</td><td>2 à 4 h</td></tr>
+<tr><td>Démo vidéo côte à côte (phases 4 et 5)</td><td>6 à 8 h</td></tr>
+<tr><td>Config et suivi du fine-tuning (phase 6)</td><td>6 à 10 h</td></tr>
+<tr><td>Rapport et soutenance</td><td>10 à 15 h</td></tr>
+<tr><td><strong>Total</strong></td><td><strong>~35 à 55 h</strong></td></tr>
+</tbody></table>
+<p>L'attente de la validation du compte Cityscapes se compte en jours, pas en heures : à demander tout de suite.</p>
+
+<h2>Ce qui peut faire exploser ces chiffres</h2>
+<ul>
+<li>Le fine-tuning de S est plus lent que prévu sur T4 : mesurer 50 pas avant de s'engager sur 20 époques.</li>
+<li>Un nombre de pas trop faible : le modèle fine-tuné reste moins bon que L, et l'IoU des petites classes en pâtit.</li>
+<li>Le naïf manque de mémoire à 2560×1280 avec L (matrices de ~5 Go chacune, plusieurs en même temps) : c'est un résultat, pas une perte de temps, mais il faut gérer l'erreur proprement.</li>
+<li>Session Kaggle coupée en plein entraînement sans checkpoint.</li>
+</ul>
+</body></html>

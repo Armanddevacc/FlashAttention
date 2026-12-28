@@ -1,0 +1,125 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Ce qui est construit</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav><h1>Ce qui est construit</h1>
+<p>Document à mettre à jour à chaque étape terminée. Statuts : à faire, en cours, validé.</p>
+<h2>Chantier kernel</h2>
+<table>
+<thead>
+<tr>
+<th>Étape</th>
+<th>Module</th>
+<th>Statut</th>
+<th>Critère de validation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Référence naïve fp32 / fp64</td>
+<td>module PyTorch du binôme</td>
+<td>fait, à intégrer au dépôt</td>
+<td>Sert d'oracle</td>
+</tr>
+<tr>
+<td>Softmax en ligne NumPy</td>
+<td>à définir</td>
+<td>à faire</td>
+<td>Égal à la référence au epsilon fp64</td>
+</tr>
+<tr>
+<td>Kernel forward (FlashAttention v1)</td>
+<td><code>FlashAttention</code> dans <code>attn.py</code>, kernel <code>csrc/attn.cu</code></td>
+<td>validé sur T4 (297 tests). Plus rapide que le naïf : ×1,7 à ×2,2 sans masque (dernier état de <code>origin/master</code> du binôme, pas encore fusionné en local)</td>
+<td>Critère du dépôt : erreur au plus 2 fois celle du naïf fp16. Notre application utilise ce kernel comme attention « flash »</td>
+</tr>
+<tr>
+<td>Kernel backward (CUDA, jalon A4)</td>
+<td>écrit par le binôme, fp16 uniquement (dropout aussi)</td>
+<td>fait côté binôme : ×1,19 à N=128, ×1,76 à N=2048 (forward + backward)</td>
+<td>Chaque gradient validé contre fp64</td>
+</tr>
+<tr>
+<td>Wrapper <code>autograd.Function</code></td>
+<td>à définir</td>
+<td>à faire</td>
+<td><code>gradcheck</code> fp64</td>
+</tr>
+<tr>
+<td>Benchmarks du papier</td>
+<td>à définir</td>
+<td>en cours (T4, puis A100, puis modèle type BERT)</td>
+<td>Mémoire linéaire en N, accélération croissante avec N</td>
+</tr>
+</tbody>
+</table>
+<h2>Chantier détection</h2>
+<table>
+<thead>
+<tr>
+<th>Étape</th>
+<th>Statut</th>
+<th>Critère de validation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Choix du GPU et du détecteur ViT</td>
+<td>proposé : T4 Kaggle, EoMT</td>
+<td>Voir 04-plan-et-ressources.md</td>
+</tr>
+<tr>
+<td>Données Cityscapes (TT100K en option)</td>
+<td>à faire</td>
+<td>Découpage fixé, seed fixée</td>
+</tr>
+<tr>
+<td>Détecteur avec attention naïve</td>
+<td>à faire</td>
+<td>AP de référence</td>
+</tr>
+<tr>
+<td>Latence naïve par résolution</td>
+<td>à faire</td>
+<td>Courbe sur GPU nommé</td>
+</tr>
+</tbody>
+</table>
+<h2>Intégration</h2>
+<table>
+<thead>
+<tr>
+<th>Étape</th>
+<th>Statut</th>
+<th>Critère de validation</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Remplacement de l'attention dans le backbone</td>
+<td>à faire</td>
+<td>Sorties identiques à l'erreur fp16 près</td>
+</tr>
+<tr>
+<td>Résolution max sous budget, puis IoU panneaux et feux</td>
+<td>à faire</td>
+<td>Deux résolutions, un GPU</td>
+</tr>
+<tr>
+<td>Extension spatio-temporelle</td>
+<td>optionnel</td>
+<td>Après la partie 2</td>
+</tr>
+</tbody>
+</table>
+<h2>Principes de code</h2>
+<ul>
+<li>Un module = une responsabilité (référence, kernel, wrapper, benchmark, détection).</li>
+<li>Peu de commentaires : le nommage et la structure portent le sens.</li>
+<li>Reproductibilité : seeds fixées, versions épinglées, un script par benchmark, résultats écrits en fichiers.</li>
+<li>Les tests de correction passent sur CPU quand c'est possible (référence, softmax en ligne), sur GPU seulement pour les kernels.</li>
+</ul></body></html>

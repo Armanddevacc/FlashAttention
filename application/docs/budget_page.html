@@ -1,0 +1,57 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><title>Détail obtenu à temps égal</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#111;color:#eee;margin:16px}
+.grid{display:grid;grid-template-columns:1fr 1fr;gap:8px}
+figure{margin:0}figcaption{padding:4px 0}
+.view{overflow:hidden;aspect-ratio:2/1;cursor:crosshair}
+.view img{width:100%;display:block;image-rendering:pixelated}
+input[type=range]{width:420px;vertical-align:middle}
+table{border-collapse:collapse;margin-top:12px}td,th{padding:3px 12px;border-bottom:1px solid #333;text-align:right}
+td:first-child,th:first-child{text-align:left}
+</style></head><body>
+<h1>À temps égal, quel détail ?</h1>
+<p>EoMT-L entraîné sur Cityscapes, T4, fp16. « flash » = code des auteurs de FlashAttention. À taille égale, les deux
+attentions donnent le même résultat : la différence vient de la taille que chacune permet.</p>
+<p>Budget par image : <input id="budget" type="range" min="0" step="1"> <b id="ms"></b>
+&nbsp; Image : <select id="image"></select>
+&nbsp; Clic sur une image : zoom ×4 (nouveau clic : retour)</p>
+<div class="grid">
+<figure><figcaption>Image</figcaption><div class="view"><img id="input"></div></figure>
+<figure><figcaption>Vérité terrain</figcaption><div class="view"><img id="truth"></div></figure>
+<figure><figcaption id="cn"></figcaption><div class="view"><img id="naive"></div></figure>
+<figure><figcaption id="cf"></figcaption><div class="view"><img id="flash"></div></figure>
+<figure><figcaption>Vert : seul flash a juste. Rouge : seule la naïve a juste.</figcaption><div class="view"><img id="diff"></div></figure>
+<div><table id="table"></table></div>
+</div>
+<script>
+const D = __DATA__, $ = id => document.getElementById(id);
+$("budget").max = D.steps.length - 1;
+$("budget").value = Math.max(0, D.steps.findIndex(s => s.budget >= 300));  // both use the whole budget there
+D.images.forEach(s => $("image").add(new Option(s, s)));
+function show() {
+  const s = D.steps[$("budget").value], i = $("image").value;
+  $("ms").textContent = s.budget + " ms";
+  $("input").src = i + "_input.jpg"; $("truth").src = i + "_truth.png";
+  for (const a of ["naive", "flash"]) $(a).src = `${i}_${a}_${s[a].size}.png`;
+  $("diff").src = `${i}_diff_${s.budget}.png`;
+  $("cn").textContent = `Naïve : ${s.naive.size}, ${s.naive.ms} ms`;
+  $("cf").textContent = `Flash : ${s.flash.size}, ${s.flash.ms} ms`;
+  const pct = v => (100 * v).toFixed(1);
+  const rows = [["mIoU", s.naive.miou, s.flash.miou], ["5 petites classes", s.naive.focus, s.flash.focus],
+    ...Object.keys(s.naive.iou).map(c => [c, s.naive.iou[c], s.flash.iou[c]])];
+  $("table").innerHTML = "<tr><th>IoU sur 500 images (%)</th><th>naïve</th><th>flash</th><th>écart</th></tr>" +
+    rows.map(([n, a, b]) => `<tr><td>${n}</td><td>${pct(a)}</td><td>${pct(b)}</td><td>${pct(b - a)}</td></tr>`).join("");
+}
+$("budget").oninput = show; $("image").onchange = show;
+let zoomed = false;
+document.querySelectorAll(".view").forEach(v => v.onclick = e => {
+  zoomed = !zoomed;
+  const r = v.getBoundingClientRect();
+  const at = `${100 * (e.clientX - r.left) / r.width}% ${100 * (e.clientY - r.top) / r.height}%`;
+  document.querySelectorAll(".view img").forEach(img => {
+    img.style.transformOrigin = at; img.style.transform = zoomed ? "scale(4)" : "none";
+  });
+});
+show();
+</script></body></html>

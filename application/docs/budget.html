@@ -1,0 +1,30 @@
+<!DOCTYPE html>
+<html lang="fr"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>À temps égal, naïve contre flash — FlashAttention</title><style>body{margin:0;background:#f6f7f9;color:#18212c;font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif}
+main{max-width:960px;margin:0 auto;padding:24px 18px 60px}h1{font-size:28px;margin:18px 0 4px}h2{font-size:20px;margin:34px 0 8px}
+nav{display:flex;flex-wrap:wrap;gap:6px}nav a{background:#fff;border:1px solid #dde2e8;border-radius:6px;padding:4px 11px;text-decoration:none;color:#1f5fa8}
+nav a.here{background:#18212c;color:#fff;border-color:#18212c}
+img{max-width:100%;background:#fff;border:1px solid #dde2e8;border-radius:8px}
+.scroll{overflow-x:auto}table{border-collapse:collapse;width:100%;background:#fff;font-size:14px;font-variant-numeric:tabular-nums}
+th,td{border-bottom:1px solid #dde2e8;padding:6px 10px;text-align:left;vertical-align:top}th{color:#596574}
+.tag{display:inline-block;font-size:12px;font-weight:600;border:1px solid;border-radius:99px;padding:0 9px;white-space:nowrap}
+.ok{color:#0a6b1d}.doubt{color:#8a5300}.todo{color:#b3261e}.box{background:#fff;border:1px solid #dde2e8;border-left:4px solid #1f5fa8;border-radius:6px;padding:2px 16px}
+.meta{color:#596574;font-size:14px}</style></head>
+<body><main><nav><a href="index.html">Vue d'ensemble</a><a href="attention.html">1 · Justesse</a><a href="reseau.html">2 · Réseau complet</a><a href="precision.html">3 · Précision</a><a href="entrainement.html">4 · Entraînement</a><a href="budget.html" class=here>5 · À temps égal</a><a href="a_faire.html">Problèmes et à faire</a></nav><h1>À temps égal, naïve contre flash</h1><p class="meta">EoMT-L entraîné sur Cityscapes · Tesla T4, fp16 · IoU sur 500 images · « flash » = kernel des auteurs</p>
+
+<p><b>Question.</b> Avec le même temps par image, la taille permise par flash donne-t-elle une meilleure segmentation ? <span class="tag ok">fiable</span></p>
+<div class="box"><p><b>Oui, entre environ 100 et 600 ms.</b> Vers 300 ms : 1,6 fois plus de pixels, +3,5 points d'IoU sur les
+petites classes et +2,9 sur les piétons. Avec un gros budget, l'écart disparaît : la naïve atteint elle aussi 1536×768, la
+meilleure taille du modèle, et flash y arrive alors 2,3 fois plus vite.</p></div>
+<p><img src="figures/iou_budget.png" alt="IoU selon le budget de temps"></p>
+<p>Les marches viennent des onze tailles mesurées. Juste avant une marche de la naïve, l'écart paraît plus grand parce qu'elle
+n'utilise pas tout son budget : le tableau ne garde que des budgets où elle l'utilise.</p><div class="scroll"><table><thead><tr><th>ms naïve / flash</th><th>taille naïve</th><th>taille flash</th><th>mIoU</th><th>5 petites classes</th></tr></thead><tbody><tr><td>91 / 159</td><td>768×384</td><td>1024×512</td><td>76,1 → 79,8</td><td>64,0 → 70,3</td></tr><tr><td>301 / 283</td><td>1024×512</td><td>1280×640</td><td>79,8 → 81,4</td><td>70,3 → 73,8</td></tr><tr><td>452 / 436</td><td>1152×576</td><td>1472×736</td><td>80,9 → 82,2</td><td>72,3 → 75,0</td></tr><tr><td>619 / 506</td><td>1280×640</td><td>1536×768</td><td>81,4 → 82,3</td><td>73,8 → 75,3</td></tr><tr><td>1 179 / 506</td><td>1536×768</td><td>1536×768</td><td>82,3 → 82,3</td><td>75,3 → 75,3</td></tr></tbody></table></div>
+<p>Naïve et flash, à taille égale, donnent le même mIoU à 0,01 point près (50 images, deux tailles).</p>
+<h2>Ce qu'on voit sur les images</h2>
+<p>La différence est discrète. Sur 20 images à 300 ms, flash seul a juste sur 3,2 % des pixels des petites classes, la naïve
+seule sur 2,3 %, surtout sur les contours.</p>
+<h2>Vidéo</h2>
+<p>1200 images de la séquence stuttgart_02, naïve en 1024×512 contre flash en 1280×640 (environ 300 ms par image), calculée à
+l'avance et rejouée à 17 images par seconde. Fichier : <code>results/5_budget_de_temps/video/comparison.mp4</code>.
+La vidéo n'a pas de vérité terrain : elle montre où les sorties diffèrent, pas laquelle a raison.</p>
+</main></body></html>

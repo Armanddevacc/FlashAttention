@@ -1,0 +1,70 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Limitations</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav><h1>Limitations</h1>
+<h2>Matérielles</h2>
+<p>Le kernel du binôme est du CUDA écrit à la main (<code>attn.cu</code>, extension PyTorch compilée avec <code>nvcc</code> via <code>setup.py</code>), pas du Triton. Il ne compile que sur une machine avec GPU NVIDIA et <code>nvcc</code>, et les flags de compilation visent aujourd'hui la T4 (<code>sm_75</code>) : un A100 demande <code>sm_80</code>. La colonne « Kernel Triton » ci-dessous vaut donc pour « kernel CUDA » : même contraintes de GPU. Conséquences :</p>
+<table>
+<thead>
+<tr>
+<th>Machine</th>
+<th>Kernel Triton</th>
+<th>Remarque</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Mac (Apple Silicon)</td>
+<td>Non</td>
+<td>Pas de CUDA ni de Triton. Seuls la référence NumPy/PyTorch et le softmax en ligne tournent (CPU ou MPS)</td>
+</tr>
+<tr>
+<td>GPU NVIDIA Turing (T4, RTX 20xx)</td>
+<td>Oui, fp16 seulement</td>
+<td>Pas de bf16 natif. Le Colab gratuit (T4) entre ici</td>
+</tr>
+<tr>
+<td>GPU NVIDIA Ampere ou plus récent (A100, RTX 30xx/40xx, L4, H100)</td>
+<td>Oui, fp16 et bf16</td>
+<td>Cible recommandée</td>
+</tr>
+<tr>
+<td>GPU AMD</td>
+<td>Possible via ROCm</td>
+<td>Non testé, hors périmètre</td>
+</tr>
+<tr>
+<td>Jetson (embarqué)</td>
+<td>Possible, selon JetPack et la version de Triton</td>
+<td>Cible réelle du cas d'usage, mais plus de risques de compatibilité</td>
+</tr>
+</tbody>
+</table>
+<p>Les paramètres du kernel dépendent du GPU :</p>
+<ul>
+<li>Taille de SRAM par SM : environ 164 Ko (A100), 100 Ko (RTX 30xx/40xx), 64 Ko (T4). Elle borne <code>BLOCK_M</code>, <code>BLOCK_N</code> et <code>num_stages</code>.</li>
+<li>Dimension de tête d : plus d est grand, plus les blocs doivent être petits.</li>
+<li>Les chiffres de latence et de résolution maximale ne valent que pour le GPU mesuré. Le sujet exige de le nommer.</li>
+</ul>
+<p>La FlashAttention officielle (bibliothèque <code>flash-attn</code>) est encore plus restrictive : GPU Ampere ou plus récent, et compilation CUDA longue. Notre kernel CUDA est plus simple à compiler mais moins optimisé qu'elle, et ne cherche pas à l'égaler.</p>
+<p>Mémoire GPU pour l'extension spatio-temporelle et le fine-tuning à haute résolution : la matrice P naïve de 16 images en 1024 × 1024 fait environ 103 Go par couche, hors de portée de tout GPU. Seul le kernel fusionné la traite. Le fine-tuning à haute résolution demande plusieurs dizaines de Go ou du gradient checkpointing.</p>
+<h2>Logicielles</h2>
+<ul>
+<li>Triton et PyTorch doivent avoir des versions compatibles. À épingler dans les dépendances.</li>
+<li><code>xformers</code> n'a pas toujours de wheel pour la version de PyTorch ou de CUDA utilisée.</li>
+<li>Les kernels fusionnés ne donnent pas de résultats bit à bit identiques à la référence : l'ordre des sommes change. La validation se fait à une tolérance, pas à l'égalité.</li>
+</ul>
+<h2>Scientifiques</h2>
+<ul>
+<li>Le gain n'existe que pour un backbone à attention globale. Un CNN ou un modèle à fenêtres comme Swin en profite peu.</li>
+<li>La baseline est l'attention naïve. <code>F.scaled_dot_product_attention</code> et TensorRT fusionnent déjà l'attention en production : nous mesurons « naïf contre fusionné », pas « l'industrie contre notre kernel ».</li>
+<li>Sous environ 1 000 tokens, l'attention pèse peu et le gain de bout en bout est faible.</li>
+<li>ViTDet n'utilise l'attention globale que sur quelques blocs : le gain de bout en bout est plafonné par cette fraction.</li>
+<li>Le gain de latence ne dit rien de la précision : il faut un fine-tuning ou une évaluation à la résolution visée, et les poids préentraînés le sont à une résolution plus basse.</li>
+<li>Le seuil d'erreur de 10⁻³ en fp16 est une proposition, à ajuster après les premières mesures.</li>
+</ul></body></html>

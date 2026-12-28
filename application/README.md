@@ -3,6 +3,9 @@
 **Results: open [`docs/index.html`](docs/index.html) in a browser** (goal, what is measured, what is missing).
 `python application/docs/build.py` rebuilds the pages and figures from `docs/data/`.
 
+**Main result (session E):** at about 300 ms per image on a T4, naive affords 1024x512 and flash 1280x640, which gives +3.5
+IoU points on the five small classes (EoMT-L, 500 images). See `docs/budget.html`.
+
 Question: under a latency budget, does the fused attention let a ViT segmenter run at a higher resolution, and does
 that higher resolution give more detail (IoU on thin classes such as poles and traffic signs)?
 FlashAttention computes the same output as naive attention. The gain is speed and memory, not a better model.
@@ -52,12 +55,16 @@ Not done: no model is trained, and the demo has not been run.
 | 3 | `equivalence` | error against fp32 for N = 1 024 to 12 800 |
 | B | `temporal` | T frames of 640 x 640 as one sequence (random weights, systems benchmark only) |
 | 4 | `prepare_data` if Cityscapes is extracted, `calibrate`, then `train --size small --attention sdpa --auto-epochs --data DIR` | fine-tuned weights |
-| 5 | `demo --video FILE --weights W` | side-by-side mp4 |
+| E | `predictions --data DIR --resolutions ...` | segmentations of 20 validation images per attention and size |
+| F | `demo --video FILE_OR_FOLDER --model cityscapes-large --budget-ms 305` | comparison mp4, sizes picked from the latency results |
 | 6 | `report` | tables and plots in `results/report/` |
 
 `DIR` holds `leftImg8bit_trainvaltest.zip` and `gtFine_trainvaltest.zip`, read without unzipping.
 
-## Decisions (nothing left open)
+## Decisions of sessions A to D (initial plan)
+
+Sessions E and F differ: eleven 2:1 sizes from 768x384 to 1536x768, a headline budget of about 300 ms (at 100 ms both
+attentions afford the same size), EoMT-L only, no training.
 
 - **Resolutions** (width x height): 1024x512, 1536x768, 2048x1024, 2560x1280. N = (H/16)(W/16) + 5 prefix tokens, from 2 053 to 12 805.
 - **Budget**: 100 ms on a T4 (roadmap). 33 ms is reported as well. The demo picks, per attention, the largest resolution within the budget from the latency results.
@@ -77,12 +84,13 @@ See `docs/a_faire.html`. In short:
 - Naive latency depends on the sequence length: slower when it is not a multiple of 8, as in the network (`kaggle/check_naive_size/`).
 - No model is trained. The session C notebook still trains with SDPA: the attention has to be chosen first.
 - Do not train with the authors' June 2022 backward without the dQ race fix (`ea38d3d2`).
-- To do: real-time demo (driving video, three attentions side by side, each panel refreshed at its measured speed). Not written yet.
+- The comparison video (session F) is computed offline and replayed at camera speed; it is not a real-time demo.
+- `python application/docs/budget_page.py RESULTS OUT` builds the page with the budget slider from the output of session E.
 
 ## Kaggle, step by step
 
 1. Upload `application/` as a private dataset (keep the folder name `application`, so `application/__main__.py` exists in it).
-2. Upload the two Cityscapes zips as a private dataset (also a few dashcam videos for session D).
+2. Upload the two Cityscapes zips as a private dataset (session F reads instead a private dataset with the frames of one Cityscapes demo sequence).
 3. New notebook from `kaggle/session_*.ipynb`: accelerator GPU T4 x2, Internet on, add the datasets. Run all.
 4. Save the version ("Save & Run All"): `results/` is in the notebook output. Add that output as input of the next session; the setup cell copies it back.
 5. Sessions: A (measurements, 5-6 h), B (accuracy, 3-4 h), C (training, ~9 h), D (accuracy of the fine-tuned model and demo, ~2 h). C builds the zips, calibrates, takes the number of epochs from the calibration and trains with SDPA.

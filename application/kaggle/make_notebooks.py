@@ -75,6 +75,25 @@ SESSIONS = {
                  "app(f'demo --video {VIDEO} --model cityscapes-small --weights {WEIGHTS} --output /kaggle/working/demo.mp4')"),
         ("code", "app('report')"),
     ]),
+    "session_e_budget": ("Session E: under a time budget, naive against flash (authors' code) with EoMT-L. About 1 to 2 GPU hours.", [
+        ("code", "SIZES = ' '.join(f'{w}x{w // 2}' for w in (768, 896, 1024, 1088, 1152, 1216, 1280, 1344, 1408, 1472, 1536))"),
+        ("markdown", "Time per image of the whole network at each size."),
+        ("code", "app(f'latency --sizes large --attentions naive flash --resolutions {SIZES}', required=True)"),
+        ("markdown", "IoU on the 500 validation images, at each size, with flash (naive computes the same output)."),
+        ("code", "app(f'evaluate --data {DATA} --model cityscapes-large --attention flash --resolutions {SIZES}', required=True)"),
+        ("markdown", "Check of that statement: naive and flash on the same 50 images."),
+        ("code", "for attention in ('naive', 'flash'):\n"
+                 "    app(f'evaluate --data {DATA} --model cityscapes-large --attention {attention} --limit 50 --resolutions 1152x576 1536x768')"),
+        ("markdown", "Segmentations of 20 images (one out of 25), by both attentions at every size."),
+        ("code", "app(f'predictions --data {DATA} --resolutions {SIZES}', required=True)"),
+    ]),
+    "session_f_video": ("Session F: comparison video at 305 ms per image, naive against flash. Under 1 GPU hour.", [
+        ("markdown", "Needs the output of session E (measured latencies) and the frames of one Cityscapes demo sequence."),
+        ("code", "FRAMES = subprocess.check_output(\"find /kaggle/input -name 'stuttgart_02*.jpg' | head -n 1\", shell=True, text=True).strip().rsplit('/', 1)[0]\n"
+                 "app(f'demo --video {FRAMES} --model cityscapes-large --budget-ms 305 --output /kaggle/working/raw.mp4', required=True)"),
+        ("code", "!ffmpeg -y -loglevel error -i /kaggle/working/raw.mp4 -c:v libx264 -crf 20 -pix_fmt yuv420p /kaggle/working/comparison.mp4 && rm /kaggle/working/raw.mp4\n"
+                 "!rm -rf /kaggle/working/FlashAttention\n!ls -lh /kaggle/working"),
+    ]),
 }
 
 
