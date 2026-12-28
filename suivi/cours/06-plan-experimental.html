@@ -1,0 +1,77 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Plan : données, entraînement, modèle</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav>
+<h1>Plan : données, entraînement, modèle</h1>
+<p>Choix retenus, les plus pertinents au 26 déc. 2026. Chaque choix a une condition de repli, parce que plusieurs points n'ont pas été vérifiés (voir « Phase 0 »).</p>
+<p><strong>État du 26 déc. 2026 :</strong> les checkpoints sont trouvés (tableau ci-dessous) ; la phase 0 est désormais la commande <code>smoke</code>, qui vérifie le GPU, le kernel et le chargement des poids. Le plan est implémenté dans <code>FlashAttention/application/</code> ; vue d'ensemble : <a href="08-schema-projet.html">schéma du projet</a>.</p>
+
+<h2>Modèle et checkpoints</h2>
+<p>Vérifié le 26/12/2026 dans le dépôt <code>tue-mps/eomt</code> (page <code>model_zoo/dinov2.md</code>) : les trois fichiers ci-dessous répondent sur Hugging Face, licence MIT. <strong>Il n'existe qu'un seul checkpoint Cityscapes, en taille L.</strong> Les tailles S et B n'existent que pour COCO panoptique.</p>
+<table><thead><tr><th>Checkpoint (Hugging Face, <code>tue-mps/…</code>)</th><th>Fichier</th><th>Entrée</th><th>Rôle dans le projet</th></tr></thead><tbody>
+<tr><td><code>cityscapes_semantic_eomt_large_1024</code> (EoMT-L, 84,2 mIoU)</td><td>1,28 Go</td><td>1024 × 1024</td><td><strong>Courbe IoU contre résolution, sans entraîner.</strong> Seul modèle déjà entraîné sur Cityscapes.</td></tr>
+<tr><td><code>coco_panoptic_eomt_small_640_2x</code> (EoMT-S, PQ 46,7)</td><td>96 Mo</td><td>640 × 640</td><td>Point de départ du fine-tuning sur Cityscapes ; modèle de la démo en temps réel.</td></tr>
+<tr><td><code>coco_panoptic_eomt_base_640_2x</code> (EoMT-B, PQ 51,6)</td><td>375 Mo</td><td>640 × 640</td><td>Idem, second point (plus précis, plus lourd).</td></tr>
+</tbody></table>
+<ul>
+<li><strong>Latence, mémoire, part de l'attention :</strong> S, B et L, sans dépendre des poids (l'architecture suffit). On obtient le gain en fonction de la taille du modèle.</li>
+<li><strong>Précision contre résolution :</strong> EoMT-L Cityscapes, évalué hors ligne. Sur T4 il est lent, donc ce n'est pas la démo temps réel.</li>
+<li><strong>Démo temps réel :</strong> EoMT-S (ou B) fine-tuné sur Cityscapes à partir du checkpoint COCO. C'est ce qui rend l'entraînement nécessaire et non plus optionnel.</li>
+<li><strong>À écarter :</strong> les variantes DINOv3 (<code>…_dinov3</code>). Leurs poids sont des deltas par rapport aux poids DINOv3, qu'il faut obtenir séparément avec accès contrôlé.</li>
+<li>Évaluation sans masque d'attention : le README donne <code>--model.network.masked_attn_enabled False</code>. Fine-tuning : <code>--model.ckpt_path …</code> et <code>--model.load_ckpt_class_head False</code> (les classes COCO ne sont pas celles de Cityscapes).</li>
+<li>Le dépôt fournit un notebook <code>inference.ipynb</code> avec téléchargement automatique, et EoMT DINOv2 existe aussi dans Hugging Face Transformers.</li>
+</ul>
+<p>Les poids S et B sont entraînés à 640 × 640 sur COCO, dont les classes n'ont pas de « panneau de signalisation » générique (seulement feu et stop) : ils ne servent pas tels quels pour la démo.</p>
+<table><thead><tr><th>Attention</th><th>Rôle</th></tr></thead><tbody>
+<tr><td><code>naive</code>, <code>sdpa</code>, <code>flash</code></td><td>Trois versions interchangeables, toutes en fp16 : <code>NaiveAttention</code>, SDPA, kernel du binôme.</td></tr>
+</tbody></table>
+
+<h2>Données</h2>
+<ul>
+<li><strong>Cityscapes</strong> : 2 975 images d'entraînement, 500 de validation, 2048 × 1024, segmentation sémantique avec panneau, feu et poteau. Inscription requise (validation manuelle).</li>
+<li><strong>Évaluation :</strong> validation uniquement. Résolutions par échelle de l'image native, en patchs de 16 :
+<table><thead><tr><th>Échelle</th><th>Taille</th><th>Tokens N</th></tr></thead><tbody>
+<tr><td>0,5</td><td>1024 × 512</td><td>2 048</td></tr>
+<tr><td>0,75</td><td>1536 × 768</td><td>4 608</td></tr>
+<tr><td>1,0 (natif)</td><td>2048 × 1024</td><td>8 192</td></tr>
+<tr><td>1,25</td><td>2560 × 1280</td><td>12 800</td></tr>
+</tbody></table></li>
+<li><strong>Métriques :</strong> IoU par classe (panneau, feu, poteau) et mIoU global, plus latence et mémoire de pointe.</li>
+<li><strong>Démo vidéo :</strong> une séquence de rue sans étiquettes (séquences Cityscapes si accessibles, sinon BDD100K ou une vidéo libre de droits). La démo est qualitative.</li>
+<li><strong>Taille des séquences Cityscapes :</strong> le jeu complet est trop gros pour Kaggle. Vérifier sur la page de téléchargement s'il existe une vidéo de démonstration plus légère.</li>
+<li><strong>Optionnel :</strong> Tsinghua-Tencent 100K si l'on veut lire le type de panneau.</li>
+</ul>
+
+<h2>Entraînement</h2>
+<ol>
+<li><strong>Aucun pour la courbe de précision :</strong> EoMT-L Cityscapes est déjà entraîné, la courbe « IoU contre résolution » se mesure sans entraîner.</li>
+<li><strong>Fine-tuning d'EoMT-S (puis B) sur Cityscapes, nécessaire pour la démo temps réel.</strong> Il n'y a pas de checkpoint Cityscapes S ou B, ni de config Cityscapes pour ces tailles dans le dépôt : à écrire en partant de la config L. Départ : checkpoint COCO panoptique, tête de classes réinitialisée. Même seed et mêmes réglages pour chaque attention, sans masque d'attention (le kernel ne le gère pas), fp16 avec <code>GradScaler</code>, quelques époques sur Cityscapes train. But : obtenir un modèle qui segmente panneau, feu et poteau, adapté à l'échelle d'entrée.</li>
+<li><strong>Comparaison d'entraînement :</strong> naïf, SDPA et kernel du binôme (le backward existe depuis le 26/12). On compare la courbe de perte, le temps par pas et la mémoire de pointe, à 1024 × 512 et 1536 × 768.</li>
+<li><strong>Mur mémoire :</strong> à 2048 × 1024 (N = 8 192), l'attention naïve garde S et P sur toutes les couches. Pour 12 couches en ViT-B, c'est de l'ordre de dizaines de Go : hors de portée d'une T4. Ordre de grandeur à confirmer par la mesure.</li>
+</ol>
+
+<h2>Phases</h2>
+<table><thead><tr><th>Phase</th><th>Contenu</th><th>Critère de fin</th></tr></thead><tbody>
+<tr><td><strong>0. Vérifications</strong></td><td>Checkpoints identifiés (voir plus haut) : à télécharger et à charger. Inférence sur image entière supportée ou non, avec le checkpoint L Cityscapes. Accès Cityscapes demandé. Sortie fp16 contre fp32 sans <code>NaN</code>.</td><td>EoMT-L Cityscapes tourne en fp16 sur une image Cityscapes, sans <code>NaN</code>.</td></tr>
+<tr><td><strong>1. Latence et mémoire</strong></td><td>Tenseurs aléatoires, batch 1, T4, chaque attention, aux résolutions du tableau.</td><td>Courbes latence et mémoire, GPU nommé. Part de l'attention par bloc.</td></tr>
+<tr><td><strong>2. Précision contre résolution</strong></td><td>IoU par classe sur la validation, aux mêmes résolutions, avec <code>sdpa</code> et EoMT-L.</td><td>Courbe IoU contre résolution avec EoMT-L.</td></tr>
+<tr><td><strong>3. Kernel du binôme</strong></td><td>Sortie contre SDPA à N de 4 000 à 8 000 (non couvert par ses tests), puis latence.</td><td>Erreur dans la tolérance fp16, troisième courbe.</td></tr>
+<tr><td><strong>4. Budget</strong></td><td>Fixer le budget (33 ms ou relatif à la T4, par exemple 100 ms). Relever la résolution maximale de chaque attention.</td><td>Deux résolutions maximales et leurs IoU.</td></tr>
+<tr><td><strong>5. Démo</strong></td><td>Vidéo côte à côte aux deux résolutions maximales.</td><td>Vidéo avec latence affichée.</td></tr>
+<tr><td><strong>6. Fine-tuning S (et B)</strong></td><td>Voir plus haut.</td><td>Tableau perte, temps, mémoire.</td></tr>
+</tbody></table>
+<p>Les phases 1 et 2 n'attendent pas le kernel. La phase 6 est nécessaire pour une démo temps réel, faute de checkpoint Cityscapes S ou B. Sans elle, la démo se limite à EoMT-L rendu hors ligne, avec la latence mesurée affichée.</p>
+
+<h2>Ce qui peut faire échouer le plan</h2>
+<ul>
+<li>Le fine-tuning de S sur T4 n'aboutit pas en un temps raisonnable : repli sur L hors ligne pour la démo.</li>
+<li>L'inférence image entière dégrade fortement les résultats par rapport aux crops.</li>
+<li>Le budget retenu est déjà tenu par le naïf à la résolution native : le gain d'IoU devient nul. Choisir le budget avant de mesurer.</li>
+<li>Le kernel du binôme est plus lent que SDPA à N élevé : à rapporter tel quel.</li>
+</ul>
+</body></html>

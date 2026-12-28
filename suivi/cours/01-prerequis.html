@@ -1,0 +1,89 @@
+<!DOCTYPE html><html lang="fr"><head><meta charset="utf-8"><title>Prérequis</title><style>
+body{font:16px/1.6 -apple-system,Segoe UI,Helvetica,Arial,sans-serif;max-width:860px;margin:2rem auto;padding:0 1rem;color:#1f2328}
+h1,h2,h3{line-height:1.25}h1{border-bottom:1px solid #d0d7de;padding-bottom:.3em}
+table{border-collapse:collapse;width:100%;margin:1rem 0;font-size:.93em}
+th,td{border:1px solid #d0d7de;padding:6px 10px;text-align:left;vertical-align:top}th{background:#f6f8fa}
+code{background:#f6f8fa;padding:.15em .35em;border-radius:4px;font-size:.9em}
+pre{background:#f6f8fa;padding:12px;border-radius:6px;overflow:auto}pre code{padding:0;background:none}
+a{color:#0969da}nav{margin-bottom:1.5rem;font-size:.9em}
+</style></head><body><nav><a href="README.md">Sommaire</a></nav><h1>Prérequis</h1>
+<h2>1. Attention</h2>
+<p>Pour Q, K, V de forme (N, d) :</p>
+<pre><code>S = QKᵀ / √d        (N, N)
+P = softmax(S)      (ligne par ligne)
+O = PV              (N, d)
+</code></pre>
+<p>Coût : Θ(N²d) FLOPs. Mémoire de l'implémentation naïve : Θ(N²) pour S et P.
+Multi-tête : h têtes de dimension d = D/h, calculées en parallèle sur le batch.</p>
+<h2>2. Softmax stable et softmax en ligne</h2>
+<p>Softmax stable : soustraire le max de la ligne avant l'exponentielle.</p>
+<p>Version en ligne : on traite S par blocs de colonnes en gardant, par ligne, le max courant m et la somme ℓ. À chaque bloc :</p>
+<pre><code>m_new = max(m, rowmax(S_ij))
+ℓ_new = exp(m − m_new) ℓ + rowsum(exp(S_ij − m_new))
+O     = diag(exp(m − m_new)) O + exp(S_ij − m_new) V_j
+</code></pre>
+<p>À la fin, O est divisé par ℓ, et L = m + log ℓ est sauvegardé pour le backward.
+Résultat exact, pas une approximation.</p>
+<h2>3. Hiérarchie mémoire GPU</h2>
+<table>
+<thead>
+<tr>
+<th>Niveau</th>
+<th>Taille typique (A100)</th>
+<th>Bande passante</th>
+</tr>
+</thead>
+<tbody>
+<tr>
+<td>Registres / SRAM (mémoire partagée)</td>
+<td>~20 Mo au total (192 Ko par SM)</td>
+<td>~19 To/s</td>
+</tr>
+<tr>
+<td>HBM (mémoire globale)</td>
+<td>40-80 Go</td>
+<td>1,5-2 To/s</td>
+</tr>
+</tbody>
+</table>
+<p>L'attention naïve est limitée par la bande passante (memory-bound) : elle lit et écrit S et P en HBM. FlashAttention garde les blocs en SRAM.</p>
+<p>Notions associées : intensité arithmétique (FLOPs / octet), modèle roofline, coalescence des accès, occupation.</p>
+<h2>4. Complexité IO</h2>
+<ul>
+<li>Attention standard : Θ(Nd + N²) accès HBM.</li>
+<li>FlashAttention : Θ(N²d²/M) accès HBM, M étant la taille de la SRAM.</li>
+</ul>
+<p>Pour d² &lt;&lt; M, le gain est un facteur de l'ordre de M/d².</p>
+<h2>5. Backward de l'attention</h2>
+<p>Avec Dᵢ = rowsum(dOᵢ ∘ Oᵢ) :</p>
+<pre><code>P_ij  = exp(S_ij − L_i)
+dV_j += P_ijᵀ dO_i
+dP_ij = dO_i V_jᵀ
+dS_ij = P_ij ∘ (dP_ij − D_i)
+dQ_i += dS_ij K_j / √d
+dK_j += dS_ijᵀ Q_i / √d
+</code></pre>
+<p>P n'est pas stocké : il est recalculé à partir de L (recomputation), ce qui échange des FLOPs contre de la mémoire.</p>
+<h2>6. Précision numérique</h2>
+<ul>
+<li>fp16 : 10 bits de mantisse, plage limitée (max 65 504). bf16 : 7 bits de mantisse, plage de fp32.</li>
+<li>Les produits se font en fp16/bf16 mais les accumulateurs (m, ℓ, O) restent en fp32.</li>
+<li>Oracle de référence en fp64. Critère du sujet : erreur relative &lt; 10⁻³ en fp16.</li>
+<li><code>torch.autograd.gradcheck</code> : différences finies en fp64.</li>
+</ul>
+<h2>7. Triton</h2>
+<p>Langage Python compilé pour GPU NVIDIA (et AMD). On écrit le kernel au niveau d'un bloc : <code>tl.program_id</code>, <code>tl.load</code>, <code>tl.store</code>, <code>tl.dot</code>, <code>tl.make_block_ptr</code>. Les paramètres <code>BLOCK_M</code>, <code>BLOCK_N</code>, <code>num_warps</code>, <code>num_stages</code> sont réglés par <code>triton.autotune</code>.</p>
+<h2>8. ViT et détection</h2>
+<ul>
+<li>Nombre de tokens : N = (H/p)² + 1. Il croît comme le carré de la résolution.</li>
+<li>Part de l'attention dans les FLOPs d'un bloc : proche de N / 6d (ViT-B, d = 768 : 0,9 à N = 4 097).</li>
+<li>ViTDet : backbone ViT plat, attention globale sur certains blocs seulement, fenêtrée sur les autres. Seuls les blocs globaux profitent du kernel.</li>
+<li>Métriques : AP, AP_small (objets de moins de 32² px en COCO), IoU.</li>
+</ul>
+<h2>9. Mesure de latence</h2>
+<ul>
+<li>Synchroniser avant et après (<code>torch.cuda.synchronize</code> ou événements CUDA).</li>
+<li>Warm-up, puis médiane sur de nombreuses itérations.</li>
+<li>Batch 1, même GPU, mêmes horloges. Exclure ou isoler le prétraitement et le post-traitement (NMS).</li>
+<li>Budget : 30 images/s ⇒ 33 ms par image.</li>
+</ul></body></html>

@@ -17,11 +17,14 @@ USER = "titouanbrunel"
 CODE = f"{USER}/flashattention-application-code"
 CITYSCAPES = ["chrisviviers/cityscapes-leftimg8bit-trainvaltest",
               "daveleeuestc/cityscapes-leftimg8bit-trainvaltest-labels"]
+FRAMES = f"{USER}/cityscapes-demo-stuttgart02"  # private: Cityscapes may not be redistributed
 SESSIONS = {  # letter: (notebook, sessions whose output it reads)
     "a": ("session_a_measurements", ""),
     "b": ("session_b_accuracy", ""),  # needs nothing from A: the report is rebuilt on the Mac
     "c": ("session_c_training", ""),
     "d": ("session_d_demo", "ac"),
+    "e": ("session_e_budget", ""),
+    "f": ("session_f_video", "e"),
 }
 
 
@@ -52,7 +55,7 @@ def stage_session(folder: Path, letter: str):
     (folder / "kernel-metadata.json").write_text(json.dumps({
         "id": slug(letter), "title": f"flashattention session {letter}", "code_file": f"{notebook}.ipynb",
         "language": "python", "kernel_type": "notebook", "is_private": True, "enable_gpu": True,
-        "enable_internet": True, "dataset_sources": [CODE, *CITYSCAPES], "competition_sources": [],
+        "enable_internet": True, "dataset_sources": [CODE, FRAMES] if letter == "f" else [CODE, *CITYSCAPES], "competition_sources": [],
         "kernel_sources": [slug(s) for s in sources],
     }, indent=2))
 
